@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 abdulloh-assistant = "abdulloh_assistant.app:main"
+abdulloh-assistant-auth = "abdulloh_assistant.auth:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "psycopg[binary]>=3.1", "ruff>=0.5", "mypy>=1.10"]

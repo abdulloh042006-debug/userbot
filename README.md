@@ -60,9 +60,10 @@ Python 3.12+ and PostgreSQL are required.
 1. Install: python -m pip install -e .
 2. Copy .env.example to .env and set Telegram API credentials, owner ID, database URL and two different encryption keys.
 3. Apply the schema: alembic upgrade head
+4. Authorize Telegram once: abdulloh-assistant-auth
 4. Start locally: python main.py
 
-On first start, the process asks for the phone number, Telegram login code and (if enabled) the 2FA password in its private console. The resulting Telethon StringSession is encrypted and stored under DATA_DIR/session; do not upload it or paste it into chat. Keep /data persistent on a host. After first authorization, restart is non-interactive.
+Before deploying, run abdulloh-assistant-auth locally. It asks for the phone number, Telegram login code and (if enabled) 2FA password, verifies OWNER_TELEGRAM_ID, then stores the encrypted Telethon session under DATA_DIR/session. Upload that encrypted file to the host at /data/session/telegram.session.enc and set the same SESSION_ENCRYPTION_KEY there. Never upload a plaintext StringSession or paste it into chat.
 
 Commands are sent by the owner from their own Telegram account:
 - /status reports whether the client is connected.
