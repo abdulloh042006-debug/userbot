@@ -52,3 +52,26 @@ alembic downgrade base      # development only
 * Admin access is decided by numeric Telegram ID on every command; denials are generic.
 * `audit_logs` rejects UPDATE/DELETE at the database level.
 * Secret Chats cannot be stored: `dialogs.dialog_type` has no `secret` value (CHECK constraint).
+
+## Run the userbot
+
+Python 3.12+ and PostgreSQL are required.
+
+1. Install: python -m pip install -e .
+2. Copy .env.example to .env and set Telegram API credentials, owner ID, database URL and two different encryption keys.
+3. Apply the schema: alembic upgrade head
+4. Start locally: python main.py
+
+On first start, the process asks for the phone number, Telegram login code and (if enabled) the 2FA password in its private console. The resulting Telethon StringSession is encrypted and stored under DATA_DIR/session; do not upload it or paste it into chat. Keep /data persistent on a host. After first authorization, restart is non-interactive.
+
+Commands are sent by the owner from their own Telegram account:
+- /status reports whether the client is connected.
+- /sync currently reports that history sync is not implemented.
+
+Automatic replies and outbound messaging automation are intentionally disabled. This is a personal-account archive foundation, not a mass-messaging tool.
+
+## Free hosting
+
+The repository includes requirements.txt and main.py for Python app hosts. On FadeHost, choose this repository and branch, set the start command to python main.py, add all .env values as private environment variables, and mount persistent storage at /data. The free tier currently advertises 256 MB RAM, 0.25 vCPU, 3 GB /data, and one always-on bot/app without a payment card. A PostgreSQL database is still required separately; do not expose its port publicly. Confirm outbound access to Telegram and your database provider in the host firewall before deployment.
+
+Never commit .env, Telegram session files, database dumps, or encryption keys.
