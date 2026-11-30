@@ -37,7 +37,7 @@ async def run() -> None:
 
     engine = create_engine(settings.database_url.get_secret_value())
     try:
-        health = await check_database(engine)
+        health = await check_database(engine, timeout_seconds=30.0)
         if not health.ok:
             raise RuntimeError(f"Database unavailable: {health.error}")
 
@@ -83,7 +83,7 @@ async def run() -> None:
 
 
 def main() -> None:
-    settings = get_settings()
+    get_settings()
     root = Path(__file__).resolve().parents[2]
     alembic_cfg = Config(str(root / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(root / "migrations"))
