@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
@@ -84,7 +83,7 @@ async def run() -> None:
 
 def main() -> None:
     get_settings()
-    root = Path(__file__).resolve().parents[2]
+    root = __import__("pathlib").Path.cwd()
     alembic_cfg = Config(str(root / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(root / "migrations"))
     command.upgrade(alembic_cfg, "head")
