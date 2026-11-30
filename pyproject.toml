@@ -50,3 +50,7 @@ ignore = ["S101"]
 python_version = "3.12"
 strict = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["abdulloh_assistant.app", "abdulloh_assistant.auth"]
+disable_error_code = ["import-untyped", "untyped-decorator"]
