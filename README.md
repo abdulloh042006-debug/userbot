@@ -1,1 +1,58 @@
-test
+# Abdulloh Assistant
+
+Personal Telegram assistant on the owner's own Telegram account using Telethon/MTProto.
+
+**Safety invariant:** automatic replies and unsolicited outbound messaging are disabled. The application refuses to start if AUTO_REPLY_ENABLED=true.
+
+## Implementation status
+
+| Area | State |
+|---|---|
+| Configuration, timezone helpers and redacting JSON logs | implemented |
+| Encrypted Telethon session storage and owner-account verification | implemented |
+| PostgreSQL schema, constraints, indexes and Alembic migration | implemented |
+| Telethon connection, reconnect support and /status | implemented |
+| History import and incremental sync | not implemented yet |
+| /sync and encrypted /backup commands | not implemented yet |
+
+## Local setup
+
+Python 3.12+ and PostgreSQL are required.
+
+1. Create a virtual environment and install: python -m pip install -e ".[dev]"
+2. Copy .env.example to .env.
+3. Set TELEGRAM_API_ID, TELEGRAM_API_HASH, OWNER_TELEGRAM_ID and DATABASE_URL.
+4. Generate two different encryption keys: python -m abdulloh_assistant.security.keygen
+5. Put SESSION_ENCRYPTION_KEY and BACKUP_ENCRYPTION_KEY into .env.
+6. Authorize your account once: abdulloh-assistant-auth
+7. Start the app: python main.py
+
+The authorization command asks for your phone number, Telegram login code and (if enabled) 2FA password in the local terminal. It verifies OWNER_TELEGRAM_ID and stores only the encrypted Telethon session under DATA_DIR/session. Do not share the session file or paste it into chat.
+
+The app runs Alembic migrations at startup. Commands are sent from your own Telegram account:
+- /status reports whether the client is connected.
+- /sync currently reports that history sync is not implemented.
+
+## Free deployment
+
+The GitHub branch feature/telegram-runtime is prepared for a Python worker host.
+
+FadeHost currently advertises one free app per verified account, 256 MB RAM, 0.25 vCPU and 3 GB persistent /data storage, without a payment card. Its rules explicitly allow a Telegram user session for your own account. The app process stays running; the free tier has a 1 GB/day traffic limit. See https://www.fadehost.com/docs/app-free-plan/ and https://www.fadehost.com/docs/app-hosting/.
+
+Deployment steps:
+1. Create a FadeHost account and verify your email.
+2. Create an app from https://github.com/abdulloh042006-debug/userbot and select branch feature/telegram-runtime.
+3. Set start command to python main.py.
+4. Add all required environment variables from .env.example as private host variables.
+5. Create a free PostgreSQL database separately on Neon. Neon currently includes 1 GB storage and 100 compute-hours per month; its compute scales to zero after inactivity. Convert its connection URL to the SQLAlchemy asyncpg form required here: postgresql+asyncpg://... and use ssl=require for TLS.
+6. Upload the encrypted local session file to /data/session/telegram.session.enc using the host file manager. Keep the exact same SESSION_ENCRYPTION_KEY used when it was created.
+7. Deploy and inspect the live logs. Confirm Telegram and database outbound access in the host firewall.
+
+Do not expose PostgreSQL publicly. Never commit .env, plaintext StringSession values, encrypted session files, database dumps or encryption keys.
+
+## Tests
+
+Tests use a disposable PostgreSQL database and never contact Telegram. Run:
+- ruff check .
+- mypy src
+- pytest -q
