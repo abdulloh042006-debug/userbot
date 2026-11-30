@@ -20,7 +20,7 @@ Personal Telegram assistant on the owner's own Telegram account using Telethon/M
 Python 3.12+ and PostgreSQL are required.
 
 1. Create a virtual environment and install: python -m pip install -e ".[dev]"
-2. Copy .env.example to .env.
+2. Copy .env.example to .env. On Windows local setup, set DATA_DIR=./data instead of /data.
 3. Set TELEGRAM_API_ID, TELEGRAM_API_HASH, OWNER_TELEGRAM_ID and DATABASE_URL.
 4. Generate two different encryption keys: python -m abdulloh_assistant.security.keygen
 5. Put SESSION_ENCRYPTION_KEY and BACKUP_ENCRYPTION_KEY into .env.
