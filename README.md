@@ -44,7 +44,7 @@ Deployment steps:
 2. Create an app from https://github.com/abdulloh042006-debug/userbot and select branch feature/telegram-runtime.
 3. Set start command to python main.py.
 4. Add all required environment variables from .env.example as private host variables.
-5. Create a free PostgreSQL database separately on Neon. Neon currently includes 1 GB storage and 100 compute-hours per month; its compute scales to zero after inactivity. Convert its connection URL to the SQLAlchemy asyncpg form required here: postgresql+asyncpg://... and use ssl=require for TLS.
+5. Create one free PostgreSQL database in FadeHost under Databases → New database. FadeHost currently offers one free database per verified account with 512 MB RAM, 0.5 vCPU and 5 GB storage. Keep public access OFF. Use the private hostname and credentials shown in Connect to build DATABASE_URL in this format: postgresql+asyncpg://USER:PASSWORD@PRIVATE_HOST:5432/DATABASE.
 6. Upload the encrypted local session file to /data/session/telegram.session.enc using the host file manager. Keep the exact same SESSION_ENCRYPTION_KEY used when it was created.
 7. Deploy and inspect the live logs. Confirm Telegram and database outbound access in the host firewall.
 
