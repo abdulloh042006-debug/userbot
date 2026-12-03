@@ -1,0 +1,45 @@
+# Secrets and environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Telegram sessions
+*.session
+*.session-journal
+*.session.enc
+session/
+sessions/
+
+# Local data, backups, exports
+data/
+backups/
+*.dump
+*.sql
+*.sql.gz
+*.enc
+exports/
+*.export.json
+result.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+/data/
