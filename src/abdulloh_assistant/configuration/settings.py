@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     reconnect_initial_delay_seconds: float = Field(default=1.0, gt=0)
     reconnect_max_delay_seconds: float = Field(default=300.0, gt=0)
 
+    # Private-chat reminders notify Saved Messages only; they never auto-reply.
+    reply_reminders_enabled: bool = True
+    reply_reminder_delay_seconds: int = Field(default=180, ge=60, le=300)
+
     # Phase 1 invariant: must stay False.
     auto_reply_enabled: bool = False
 

@@ -2,7 +2,7 @@
 
 Personal Telegram assistant on the owner's own Telegram account using Telethon/MTProto.
 
-**Safety invariant:** automatic replies and unsolicited outbound messaging are disabled. The application refuses to start if AUTO_REPLY_ENABLED=true.
+**Safety invariant:** automatic replies to contacts and unsolicited outbound messaging are disabled. The application refuses to start if AUTO_REPLY_ENABLED=true. Private-chat reminders send a note only to the owner's Saved Messages.
 
 ## Implementation status
 
@@ -12,8 +12,26 @@ Personal Telegram assistant on the owner's own Telegram account using Telethon/M
 | Encrypted Telethon session storage and owner-account verification | implemented |
 | PostgreSQL schema, constraints, indexes and Alembic migration | implemented |
 | Telethon connection, reconnect support and /status | implemented |
+| Three-minute private-chat reminders to Saved Messages | implemented |
 | History import and incremental sync | not implemented yet |
 | /sync and encrypted /backup commands | not implemented yet |
+| AI-generated replies and chat memory | disabled / not implemented |
+
+## Private-chat reminders
+
+- A new incoming **private** message starts (or resets) a 180-second timer.
+- If the owner sends any message or edits an outgoing message in that same private chat, the timer is cancelled.
+- If no owner reply arrives, one reminder is sent to the owner's Saved Messages with the contact name, optional username, chat ID and last message ID.
+- The reminder does not include the incoming message text and does not send any Telegram content to an AI provider.
+- Only one reminder is sent per conversation until the owner replies. New messages do not cause repeated reminders while that reminder is outstanding.
+- Telegram online/offline status is deliberately not used: other desktop applications can keep the account online without the owner actually replying.
+- Pending timers are held in process memory; a worker restart clears timers that have not fired yet. The feature starts cleanly again after restart.
+
+## AI provider status
+
+AI-generated responses are not active. Telegram's API and content-licensing terms restrict use or deployment of AI on Telegram-derived content; the terms describe a narrow exception that may be granted when every relevant participant gives explicit, informed, affirmative and continuing consent for the specific chat/context. Consent in one chat does not transfer to another. Do not enable a third-party AI provider until the Telegram permission/terms position and the chat participants' consent have been established.
+
+The user-suggested unofficial proxy endpoint is not configured. Only official provider endpoints should be considered later, after a privacy and terms review. API keys must be stored as private environment variables, never in the repository.
 
 ## Local setup
 
@@ -30,7 +48,7 @@ Python 3.12+ and PostgreSQL are required.
 The authorization command asks for your phone number, Telegram login code and (if enabled) 2FA password in the local terminal. It verifies OWNER_TELEGRAM_ID and stores only the encrypted Telethon session under DATA_DIR/session. Do not share the session file or paste it into chat.
 
 The app runs Alembic migrations at startup. Commands are sent from your own Telegram account:
-- /status reports whether the client is connected.
+- /status reports whether the client is connected, whether automatic replies are disabled, and the reminder setting.
 - /sync currently reports that history sync is not implemented.
 
 ## Free deployment

@@ -13,6 +13,7 @@ from telethon.sessions import StringSession
 from abdulloh_assistant.configuration.logging_setup import configure_logging
 from abdulloh_assistant.configuration.settings import get_settings
 from abdulloh_assistant.database.session import check_database, create_engine
+from abdulloh_assistant.reminders import PendingReplyReminder, ReplyReminderManager
 from abdulloh_assistant.security.crypto import SecretBox
 from abdulloh_assistant.security.session_store import EncryptedSessionStore
 
@@ -63,18 +64,90 @@ async def run() -> None:
 
             logger.info("Telegram account connected", extra={"owner_id": me.id})
 
+            async def send_saved_message_reminder(reminder: PendingReplyReminder) -> None:
+                minutes = max(1, round(settings.reply_reminder_delay_seconds / 60))
+                contact = reminder.sender_name
+                if reminder.username:
+                    contact += f" (@{reminder.username})"
+                message = (
+                    f"⏰ Javobsiz xabar: {minutes} daqiqa bo‘ldi.\n"
+                    f"Suhbatdosh: {contact}\n"
+                    f"Chat ID: {reminder.chat_id}\n"
+                    f"Oxirgi xabar ID: {reminder.last_message_id}\n\n"
+                    "Javob berish uchun Telegram’dagi shu shaxsiy chatni oching."
+                )
+                # The incoming message text is deliberately not copied or sent to any AI API.
+                await client.send_message("me", message)
+
+            reminder_manager = ReplyReminderManager(
+                settings.reply_reminder_delay_seconds,
+                send_saved_message_reminder,
+            )
+
+            @client.on(events.NewMessage(incoming=True))
+            async def incoming_private_message(event: events.NewMessage.Event) -> None:
+                if not settings.reply_reminders_enabled or not event.is_private:
+                    return
+                if event.chat_id is None or event.sender_id is None:
+                    return
+                if event.sender_id == settings.owner_telegram_id:
+                    return
+
+                sender = await event.get_sender()
+                if sender is None or bool(getattr(sender, "bot", False)):
+                    return
+
+                first_name = str(getattr(sender, "first_name", "") or "")
+                last_name = str(getattr(sender, "last_name", "") or "")
+                sender_name = " ".join(part for part in (first_name, last_name) if part)
+                username = getattr(sender, "username", None)
+
+                reminder_manager.schedule(
+                    chat_id=event.chat_id,
+                    sender_name=sender_name or "Telegram foydalanuvchisi",
+                    username=str(username) if username else None,
+                    message_id=event.id,
+                )
+
+            @client.on(events.NewMessage(outgoing=True))
+            async def owner_replied(event: events.NewMessage.Event) -> None:
+                if event.is_private and event.chat_id is not None:
+                    reminder_manager.cancel(event.chat_id)
+
+            @client.on(events.MessageEdited(outgoing=True))
+            async def owner_edited_message(event: events.MessageEdited.Event) -> None:
+                if event.is_private and event.chat_id is not None:
+                    reminder_manager.cancel(event.chat_id)
+
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/status$"))
             async def status_handler(event: events.NewMessage.Event) -> None:
                 if event.sender_id == settings.owner_telegram_id:
-                    await event.reply("Abdulloh Assistant: online. Automatic replies: OFF.")
+                    reminder_state = (
+                        f"ON ({settings.reply_reminder_delay_seconds // 60} min)"
+                        if settings.reply_reminders_enabled
+                        else "OFF"
+                    )
+                    await event.reply(
+                        "Abdulloh Assistant: online. Automatic replies: OFF. "
+                        f"Saved Messages reminders: {reminder_state}."
+                    )
 
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/sync$"))
             async def sync_handler(event: events.NewMessage.Event) -> None:
                 if event.sender_id == settings.owner_telegram_id:
                     await event.reply("History sync is not enabled yet. No messages were sent.")
 
-            logger.info("Userbot running; automatic replies are disabled")
-            await client.run_until_disconnected()
+            logger.info(
+                "Userbot running; automatic replies are disabled",
+                extra={
+                    "reply_reminders_enabled": settings.reply_reminders_enabled,
+                    "reply_reminder_delay_seconds": settings.reply_reminder_delay_seconds,
+                },
+            )
+            try:
+                await client.run_until_disconnected()
+            finally:
+                reminder_manager.close()
         finally:
             if client.is_connected():
                 await client.disconnect()
