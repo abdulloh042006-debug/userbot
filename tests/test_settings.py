@@ -15,7 +15,7 @@ def test_valid_configuration(valid_env):
     assert s.telegram_api_id == 12345
     assert s.owner_telegram_id == 777000111
     assert s.timezone == "Asia/Tashkent"
-    assert s.auto_reply_enabled is False
+    assert s.auto_reply_enabled is True
     assert s.reply_reminders_enabled is False
     assert s.reply_reminder_delay_seconds == 180
     assert s.session_file.name == "telegram.session.enc"
