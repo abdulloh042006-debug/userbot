@@ -165,7 +165,10 @@ async def run() -> None:
                 elif action == "status":
                     status = "ON" if auto_state.is_enabled() else "OFF"
                     connection = "ulangan" if business_bot is not None else "ulanmagan"
-                    reply = f"Automatic replies: {status}. Secretary bot: {connection}. Delay: 3 min."
+                    reply = (
+                        f"Automatic replies: {status}. "
+                        f"Secretary bot: {connection}. Delay: 3 min."
+                    )
                 else:
                     reply = "Buyruqlar: /auto on, /auto off, /auto status"
                 await event.reply(reply)
