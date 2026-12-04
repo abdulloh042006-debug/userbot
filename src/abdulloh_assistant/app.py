@@ -1,4 +1,5 @@
-"""Long-running Telegram userbot process."""
+"""Long-running Telegram userbot plus official Business Bot integration."""
+
 from __future__ import annotations
 
 import asyncio
@@ -10,9 +11,15 @@ from alembic.config import Config
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
+from abdulloh_assistant.auto_reply import AutoReplyState
+from abdulloh_assistant.business_bot import TelegramBusinessBot
 from abdulloh_assistant.configuration.logging_setup import configure_logging
 from abdulloh_assistant.configuration.settings import get_settings
-from abdulloh_assistant.database.session import check_database, create_engine
+from abdulloh_assistant.database.session import (
+    check_database,
+    create_engine,
+    create_session_factory,
+)
 from abdulloh_assistant.reminders import PendingReplyReminder, ReplyReminderManager
 from abdulloh_assistant.security.crypto import SecretBox
 from abdulloh_assistant.security.session_store import EncryptedSessionStore
@@ -23,8 +30,6 @@ logger = logging.getLogger(__name__)
 async def run() -> None:
     settings = get_settings()
     configure_logging(settings.log_level)
-    if settings.auto_reply_enabled:
-        raise RuntimeError("Automatic replies are forbidden")
 
     store = EncryptedSessionStore(
         settings.session_file,
@@ -37,10 +42,19 @@ async def run() -> None:
         )
 
     engine = create_engine(settings.database_url.get_secret_value())
+    business_bot: TelegramBusinessBot | None = None
     try:
         health = await check_database(engine, timeout_seconds=30.0)
         if not health.ok:
             raise RuntimeError(f"Database unavailable: {health.error}")
+
+        sessions = create_session_factory(engine)
+        auto_state = AutoReplyState(
+            sessions,
+            default_enabled=settings.auto_reply_enabled,
+            owner_telegram_id=settings.owner_telegram_id,
+        )
+        await auto_state.load()
 
         client = TelegramClient(
             StringSession(session_string),
@@ -64,6 +78,19 @@ async def run() -> None:
 
             logger.info("Telegram account connected", extra={"owner_id": me.id})
 
+            if settings.bot_token is not None:
+                business_bot = TelegramBusinessBot(
+                    settings.bot_token.get_secret_value(),
+                    settings.owner_telegram_id,
+                    settings.reply_reminder_delay_seconds,
+                    auto_state,
+                )
+                await business_bot.start()
+            else:
+                logger.warning(
+                    "BOT_TOKEN is not configured; Secretary Mode auto-replies are unavailable"
+                )
+
             async def send_saved_message_reminder(reminder: PendingReplyReminder) -> None:
                 minutes = max(1, round(settings.reply_reminder_delay_seconds / 60))
                 contact = reminder.sender_name
@@ -76,7 +103,6 @@ async def run() -> None:
                     f"Oxirgi xabar ID: {reminder.last_message_id}\n\n"
                     "Javob berish uchun Telegram’dagi shu shaxsiy chatni oching."
                 )
-                # The incoming message text is deliberately not copied or sent to any AI API.
                 await client.send_message("me", message)
 
             reminder_manager = ReplyReminderManager(
@@ -101,7 +127,6 @@ async def run() -> None:
                 last_name = str(getattr(sender, "last_name", "") or "")
                 sender_name = " ".join(part for part in (first_name, last_name) if part)
                 username = getattr(sender, "username", None)
-
                 reminder_manager.schedule(
                     chat_id=event.chat_id,
                     sender_name=sender_name or "Telegram foydalanuvchisi",
@@ -113,22 +138,52 @@ async def run() -> None:
             async def owner_replied(event: events.NewMessage.Event) -> None:
                 if event.is_private and event.chat_id is not None:
                     reminder_manager.cancel(event.chat_id)
+                    if business_bot is not None:
+                        business_bot.reply_manager.cancel(event.chat_id)
 
             @client.on(events.MessageEdited(outgoing=True))
             async def owner_edited_message(event: events.MessageEdited.Event) -> None:
                 if event.is_private and event.chat_id is not None:
                     reminder_manager.cancel(event.chat_id)
+                    if business_bot is not None:
+                        business_bot.reply_manager.cancel(event.chat_id)
+
+            @client.on(events.NewMessage(outgoing=True, pattern=r"^/auto(?:\s|$)"))
+            async def auto_command(event: events.NewMessage.Event) -> None:
+                if event.sender_id != settings.owner_telegram_id:
+                    return
+                parts = (event.raw_text or "").strip().split()
+                action = parts[1].lower() if len(parts) > 1 else "status"
+                if action == "on":
+                    await auto_state.set_enabled(True)
+                    reply = "Avtomatik javob YOQILDI. Kechikish: 3 daqiqa."
+                elif action == "off":
+                    await auto_state.set_enabled(False)
+                    if business_bot is not None:
+                        business_bot.reply_manager.clear()
+                    reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
+                elif action == "status":
+                    status = "ON" if auto_state.is_enabled() else "OFF"
+                    connection = "ulangan" if business_bot is not None else "ulanmagan"
+                    reply = f"Automatic replies: {status}. Secretary bot: {connection}. Delay: 3 min."
+                else:
+                    reply = "Buyruqlar: /auto on, /auto off, /auto status"
+                await event.reply(reply)
 
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/status$"))
             async def status_handler(event: events.NewMessage.Event) -> None:
                 if event.sender_id == settings.owner_telegram_id:
+                    auto_status = "ON" if auto_state.is_enabled() else "OFF"
+                    bot_status = "connected" if business_bot is not None else "not configured"
                     reminder_state = (
                         f"ON ({settings.reply_reminder_delay_seconds // 60} min)"
                         if settings.reply_reminders_enabled
                         else "OFF"
                     )
                     await event.reply(
-                        "Abdulloh Assistant: online. Automatic replies: OFF. "
+                        "Abdulloh Assistant: online.\n"
+                        f"Automatic replies: {auto_status}.\n"
+                        f"Secretary bot: {bot_status}.\n"
                         f"Saved Messages reminders: {reminder_state}."
                     )
 
@@ -138,16 +193,20 @@ async def run() -> None:
                     await event.reply("History sync is not enabled yet. No messages were sent.")
 
             logger.info(
-                "Userbot running; automatic replies are disabled",
+                "Abdulloh Assistant running",
                 extra={
+                    "business_bot_configured": business_bot is not None,
+                    "auto_reply_enabled": auto_state.is_enabled(),
                     "reply_reminders_enabled": settings.reply_reminders_enabled,
-                    "reply_reminder_delay_seconds": settings.reply_reminder_delay_seconds,
+                    "reply_delay_seconds": settings.reply_reminder_delay_seconds,
                 },
             )
             try:
                 await client.run_until_disconnected()
             finally:
                 reminder_manager.close()
+                if business_bot is not None:
+                    await business_bot.close()
         finally:
             if client.is_connected():
                 await client.disconnect()
