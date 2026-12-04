@@ -99,7 +99,10 @@ class TelegramBusinessBot:
         async with self._http.post(url, json=params or {}) as response:
             payload = await response.json(content_type=None)
         if response.status != 200 or not isinstance(payload, dict) or not payload.get("ok"):
-            code = int(payload.get("error_code", response.status)) if isinstance(payload, dict) else response.status
+            if isinstance(payload, dict):
+                code = int(payload.get("error_code", response.status))
+            else:
+                code = response.status
             raise TelegramBotAPIError(method, code)
         return payload.get("result")
 
@@ -138,7 +141,7 @@ class TelegramBusinessBot:
                     extra={"method": exc.method, "error_code": exc.error_code},
                 )
                 await asyncio.sleep(3)
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (TimeoutError, aiohttp.ClientError):
                 logger.warning("Telegram Business network connection interrupted")
                 await asyncio.sleep(3)
 
