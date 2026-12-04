@@ -16,6 +16,8 @@ def test_valid_configuration(valid_env):
     assert s.owner_telegram_id == 777000111
     assert s.timezone == "Asia/Tashkent"
     assert s.auto_reply_enabled is False
+    assert s.reply_reminders_enabled is True
+    assert s.reply_reminder_delay_seconds == 180
     assert s.session_file.name == "telegram.session.enc"
 
 
@@ -40,6 +42,8 @@ def test_reads_from_environment(valid_env, monkeypatch):
         ("TIMEZONE", "Mars/Olympus"),
         ("SYNC_BATCH_SIZE", "101"),
         ("SYNC_REQUESTS_PER_SECOND", "50"),
+        ("REPLY_REMINDER_DELAY_SECONDS", "59"),
+        ("REPLY_REMINDER_DELAY_SECONDS", "301"),
     ],
 )
 def test_invalid_values_are_rejected(valid_env, field, value):
