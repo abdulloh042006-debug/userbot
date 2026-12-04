@@ -15,10 +15,26 @@ def test_valid_configuration(valid_env):
     assert s.telegram_api_id == 12345
     assert s.owner_telegram_id == 777000111
     assert s.timezone == "Asia/Tashkent"
-    assert s.auto_reply_enabled is False
+    assert s.auto_reply_enabled is True
     assert s.reply_reminders_enabled is False
     assert s.reply_reminder_delay_seconds == 180
     assert s.session_file.name == "telegram.session.enc"
+
+
+def test_auto_reply_can_be_enabled(valid_env):
+    assert make(valid_env, AUTO_REPLY_ENABLED="true").auto_reply_enabled is True
+
+
+def test_auto_reply_defaults_on_when_not_overridden(valid_env):
+    env = {key: value for key, value in valid_env.items() if key != "AUTO_REPLY_ENABLED"}
+    assert make(env).auto_reply_enabled is True
+
+
+def test_bot_token_is_loaded_as_secret(valid_env):
+    token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
+    settings = make(valid_env, BOT_TOKEN=token)
+    assert settings.bot_token is not None
+    assert token not in repr(settings)
 
 
 def test_reads_from_environment(valid_env, monkeypatch):
@@ -36,7 +52,7 @@ def test_reads_from_environment(valid_env, monkeypatch):
         ("TELEGRAM_API_HASH", "0123456789abcdef"),
         ("OWNER_TELEGRAM_ID", "-5"),
         ("DATABASE_URL", "mysql://u:p@h/db"),
-        ("DATABASE_URL", "postgresql://u:p@h/db"),  # wrong driver
+        ("DATABASE_URL", "postgresql://u:p@h/db"),
         ("SESSION_ENCRYPTION_KEY", "short"),
         ("BACKUP_ENCRYPTION_KEY", "too-short"),
         ("TIMEZONE", "Mars/Olympus"),
@@ -66,11 +82,6 @@ def test_required_values_are_enforced(valid_env, missing):
     env = {k: v for k, v in valid_env.items() if k != missing}
     with pytest.raises(ValidationError):
         make(env)
-
-
-def test_auto_reply_cannot_be_enabled(valid_env):
-    with pytest.raises(ValidationError):
-        make(valid_env, AUTO_REPLY_ENABLED="true")
 
 
 def test_keys_must_differ(valid_env):
@@ -107,7 +118,7 @@ def test_presentation_timezone_is_tashkent():
     from datetime import UTC, datetime
 
     moment = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
-    assert to_local(moment, "Asia/Tashkent").hour == 5  # UTC+5, no DST
+    assert to_local(moment, "Asia/Tashkent").hour == 5
     assert format_local(moment, "Asia/Tashkent").endswith("+05")
     assert utcnow().utcoffset().total_seconds() == 0
     with pytest.raises(ValueError):

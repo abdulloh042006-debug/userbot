@@ -1,8 +1,7 @@
 """Environment-based application settings.
 
-All secrets come from the environment (or a local, git-ignored ``.env``). Validation
-errors never echo input values (``hide_input_in_errors``) so a bad secret cannot leak
-into startup logs.
+All secrets come from the environment (or a local, git-ignored .env). Validation
+errors never echo input values (hide_input_in_errors=True) so secrets cannot leak.
 """
 
 from __future__ import annotations
@@ -31,35 +30,36 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
-    # Telegram
+    # Telegram profile and official Secretary Mode bot.
     telegram_api_id: int = Field(gt=0)
     telegram_api_hash: SecretStr
     owner_telegram_id: int = Field(gt=0)
+    bot_token: SecretStr | None = None
 
-    # Infrastructure
+    # Infrastructure.
     database_url: SecretStr
     data_dir: Path = Path("/data")
 
-    # Encryption material
+    # Encryption material.
     session_encryption_key: SecretStr
     backup_encryption_key: SecretStr
 
-    # Presentation / logging
+    # Presentation / logging.
     timezone: str = "Asia/Tashkent"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
-    # Sync tuning. Telegram returns at most 100 messages per history request.
+    # Sync tuning.
     sync_batch_size: int = Field(default=100, ge=1, le=100)
     sync_requests_per_second: float = Field(default=1.0, gt=0, le=5)
     reconnect_initial_delay_seconds: float = Field(default=1.0, gt=0)
     reconnect_max_delay_seconds: float = Field(default=300.0, gt=0)
 
-    # Private-chat reminders notify Saved Messages only; they never auto-reply.
+    # Saved Messages reminders stay off; business auto-replies use the same 3-minute delay.
     reply_reminders_enabled: bool = False
     reply_reminder_delay_seconds: int = Field(default=180, ge=60, le=300)
 
-    # Phase 1 invariant: must stay False.
-    auto_reply_enabled: bool = False
+    # Runtime state is persisted in PostgreSQL and can be changed with /auto.
+    auto_reply_enabled: bool = True
 
     @field_validator("telegram_api_hash")
     @classmethod
@@ -100,13 +100,6 @@ class Settings(BaseSettings):
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError("TIMEZONE is not a valid IANA timezone") from None
-        return value
-
-    @field_validator("auto_reply_enabled")
-    @classmethod
-    def _forbid_auto_reply(cls, value: bool) -> bool:
-        if value:
-            raise ValueError("automatic replies are disabled in Phase 1")
         return value
 
     @model_validator(mode="after")

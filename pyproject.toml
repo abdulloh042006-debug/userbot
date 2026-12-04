@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "abdulloh-assistant"
 version = "0.1.0"
-description = "Personal Telegram AI secretary - Phase 1 foundation"
+description = "Personal Telegram assistant with Telegram Business auto-replies"
 requires-python = ">=3.12"
 dependencies = [
     "sqlalchemy[asyncio]>=2.0.30,<2.1",
@@ -16,6 +16,7 @@ dependencies = [
     "cryptography>=42",
     "tzdata>=2024.1",
     "telethon>=1.36,<2.0",
+    "aiohttp>=3.9,<4",
     "python-dotenv>=1.0",
 ]
 
@@ -52,5 +53,5 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["abdulloh_assistant.app", "abdulloh_assistant.auth"]
+module = ["abdulloh_assistant.app", "abdulloh_assistant.auth", "abdulloh_assistant.business_bot"]
 disable_error_code = ["import-untyped", "untyped-decorator"]
