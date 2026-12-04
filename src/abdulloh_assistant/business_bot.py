@@ -61,16 +61,23 @@ class TelegramBusinessBot:
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=35, connect=10)
         self._http = aiohttp.ClientSession(timeout=timeout)
-        me = await self._call("getMe")
-        if not isinstance(me, dict) or not me.get("id"):
-            raise RuntimeError("Telegram Bot API returned an invalid bot identity")
-        logger.info(
-            "Telegram Business bot authenticated",
-            extra={"bot_username": me.get("username", "unknown")},
-        )
-        # Long polling and a webhook cannot be used at the same time.
-        await self._call("deleteWebhook", {"drop_pending_updates": False})
-        self._poll_task = asyncio.create_task(self._poll_updates(), name="telegram-business-poll")
+        try:
+            me = await self._call("getMe")
+            if not isinstance(me, dict) or not me.get("id"):
+                raise RuntimeError("Telegram Bot API returned an invalid bot identity")
+            logger.info(
+                "Telegram Business bot authenticated",
+                extra={"bot_username": me.get("username", "unknown")},
+            )
+            # Long polling and a webhook cannot be used at the same time.
+            await self._call("deleteWebhook", {"drop_pending_updates": False})
+            self._poll_task = asyncio.create_task(
+                self._poll_updates(), name="telegram-business-poll"
+            )
+        except Exception:
+            await self._http.close()
+            self._http = None
+            raise
 
     async def close(self) -> None:
         self._closed = True
@@ -156,13 +163,10 @@ class TelegramBusinessBot:
         if isinstance(deleted, dict):
             chat = deleted.get("chat") or {}
             chat_id = chat.get("id")
-            message_ids = set(deleted.get("message_ids") or [])
+            message_ids = {int(value) for value in (deleted.get("message_ids") or [])}
             if isinstance(chat_id, int):
-                pending = self.reply_manager.pending_chat_ids
-                if chat_id in pending:
-                    # If the latest pending message was deleted, do not answer it.
-                    # The next incoming message will start a fresh quiet-period timer.
-                    self.reply_manager.cancel(chat_id)
+                # Only cancel if the deleted message is the latest one awaiting a reply.
+                self.reply_manager.cancel_if_deleted(chat_id, message_ids)
             return
 
         control_message = update.get("message")
