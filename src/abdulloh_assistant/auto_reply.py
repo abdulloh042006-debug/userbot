@@ -70,6 +70,11 @@ class DelayedAutoReplyManager:
                 self._pending.pop(chat_id, None)
                 task.cancel()
 
+    def cancel_if_deleted(self, chat_id: int, message_ids: set[int]) -> None:
+        pending = self._pending.get(chat_id)
+        if pending is not None and pending[0].message_id in message_ids:
+            self.cancel(chat_id)
+
     def clear(self) -> None:
         for _, task in self._pending.values():
             task.cancel()
