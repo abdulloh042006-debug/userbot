@@ -12,16 +12,17 @@ Personal Telegram assistant on the owner's own Telegram account using Telethon/M
 | Encrypted Telethon session storage and owner-account verification | implemented |
 | PostgreSQL schema, constraints, indexes and Alembic migration | implemented |
 | Telethon connection, reconnect support and /status | implemented |
-| Three-minute private-chat reminders to Saved Messages | implemented |
+| Three-minute private-chat reminder (optional, disabled by default) | implemented |
+| Automatic AI replies | blocked pending Telegram permission and per-chat consent |
 | History import and incremental sync | not implemented yet |
 | /sync and encrypted /backup commands | not implemented yet |
 | AI-generated replies and chat memory | disabled / not implemented |
 
 ## Private-chat reminders
 
-- A new incoming **private** message starts (or resets) a 180-second timer.
+- A new incoming **private** message starts (or resets) a 180-second timer only when REPLY_REMINDERS_ENABLED=true.
 - If the owner sends any message or edits an outgoing message in that same private chat, the timer is cancelled.
-- If no owner reply arrives, one reminder is sent to the owner's Saved Messages with the contact name, optional username, chat ID and last message ID.
+- If no owner reply arrives, one reminder is sent to the owner's Saved Messages with the contact name, optional username, chat ID and last message ID. Reminders are disabled by default.
 - The reminder does not include the incoming message text and does not send any Telegram content to an AI provider.
 - Only one reminder is sent per conversation until the owner replies. New messages do not cause repeated reminders while that reminder is outstanding.
 - Telegram online/offline status is deliberately not used: other desktop applications can keep the account online without the owner actually replying.
