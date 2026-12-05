@@ -84,6 +84,7 @@ async def run() -> None:
                     settings.owner_telegram_id,
                     settings.reply_reminder_delay_seconds,
                     auto_state,
+                    ai_api_url=settings.ai_api_url,
                 )
                 await business_bot.start()
             else:
@@ -165,9 +166,14 @@ async def run() -> None:
                 elif action == "status":
                     status = "ON" if auto_state.is_enabled() else "OFF"
                     connection = "ulangan" if business_bot is not None else "ulanmagan"
+                    ai_status = (
+                        "Bepul AI API manzili sozlangan"
+                        if business_bot is not None and business_bot.ai_configured
+                        else "AI API ulanmagan"
+                    )
                     reply = (
                         f"Automatic replies: {status}. "
-                        f"Secretary bot: {connection}. Delay: 3 min."
+                        f"Secretary bot: {connection}. {ai_status}. Delay: 3 min."
                     )
                 else:
                     reply = "Buyruqlar: /auto on, /auto off, /auto status"

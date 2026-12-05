@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     telegram_api_hash: SecretStr
     owner_telegram_id: int = Field(gt=0)
     bot_token: SecretStr | None = None
+    # User-provided free DeepSeek-compatible text endpoint; no API key required.
+    ai_api_url: str = "https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php"
 
     # Infrastructure.
     database_url: SecretStr

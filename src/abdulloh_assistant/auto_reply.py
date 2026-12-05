@@ -165,20 +165,3 @@ class AutoReplyState:
         return self._enabled
 
 
-def compose_basic_reply(text: str) -> str:
-    """Private, local-only fallback; no conversation text leaves Telegram."""
-    normalised = " ".join(text.casefold().split())
-    if any(
-        greeting in normalised
-        for greeting in ("assalomu alaykum", "assalom", "salom", "hello", "hi ")
-    ):
-        return (
-            "Va alaykum assalom! Xabaringizni oldim. "
-            "Hozir biroz bandman, imkon topishim bilan javob yozaman."
-        )
-    if "?" in normalised:
-        return (
-            "Savolingizni oldim. Hozir biroz bandman, "
-            "bo‘shaganimda batafsil javob beraman."
-        )
-    return "Xabaringizni oldim. Hozir biroz bandman, bo‘shaganimda albatta yozaman."

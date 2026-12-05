@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any
@@ -13,7 +14,6 @@ from abdulloh_assistant.auto_reply import (
     AutoReplyState,
     DelayedAutoReplyManager,
     PendingAutoReply,
-    compose_basic_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,11 +43,15 @@ class TelegramBusinessBot:
         owner_telegram_id: int,
         delay_seconds: int,
         auto_reply_state: AutoReplyState,
+        *,
+        ai_api_url: str,
     ) -> None:
         self._token = token
         self._owner_id = owner_telegram_id
         self._delay_seconds = delay_seconds
         self._state = auto_reply_state
+        self._ai_api_url = ai_api_url.strip()
+        self._history: dict[int, list[dict[str, str]]] = {}
         self._http: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -57,6 +61,10 @@ class TelegramBusinessBot:
             self._send_business_reply,
             self._state.is_enabled,
         )
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self._ai_api_url)
 
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=35, connect=10)
@@ -202,13 +210,19 @@ class TelegramBusinessBot:
             or chat.get("type") != "private"
             or not isinstance(chat_id, int)
             or not isinstance(sender_id, int)
-            or sender_id == self._owner_id
-            or sender.get("is_bot", False)
         ):
             return
 
         text = str(message.get("text") or message.get("caption") or "").strip()
-        if not text:
+        if sender_id == self._owner_id:
+            # A manual owner reply must cancel the pending AI response for this chat.
+            self.reply_manager.cancel(chat_id)
+            if text:
+                self._append_history(chat_id, "assistant", text)
+            return
+        if sender.get("is_bot", False) or message.get("sender_business_bot"):
+            return
+        if not text or not self._ai_api_url:
             return
 
         connection = await self._get_connection(connection_id)
@@ -230,6 +244,7 @@ class TelegramBusinessBot:
             for part in (sender.get("first_name"), sender.get("last_name"))
             if part
         )
+        self._append_history(chat_id, "user", text)
         item = PendingAutoReply(
             connection_id=connection_id,
             chat_id=chat_id,
@@ -255,13 +270,116 @@ class TelegramBusinessBot:
             {
                 "business_connection_id": item.connection_id,
                 "chat_id": item.chat_id,
-                "text": compose_basic_reply(item.text),
+                "text": await self._generate_reply(item.chat_id),
             },
         )
         logger.info(
             "Business auto-reply sent",
             extra={"chat_id": item.chat_id, "message_id": item.message_id},
         )
+
+    async def _generate_reply(self, chat_id: int) -> str:
+        """Use the owner's free text= endpoint with this chat's recent context."""
+        if self._http is None or not self._ai_api_url:
+            raise RuntimeError("AI API endpoint is not configured")
+
+        history = self._history.get(chat_id, [])[-8:]
+        lines = [
+            "Sen Abdulloh uchun Telegram xabarlariga javob tayyorlaydigan yordamchisan.",
+            "Suhbatdagi oxirgi xabarlar mazmunini hisobga ol.",
+            "Suhbatdosh qaysi tilda yozsa, o‘sha tilda javob ber.",
+            "Tabiiy, aniq va qisqa yoz; odatda 1-3 gap yetarli.",
+            "O‘zingni Abdulloh deb tanishtirma, bilmagan narsangni to‘qima,",
+            "bajarilmagan ishni bajardim deb aytma va asossiz va'da berma.",
+            "Faqat yuboriladigan javob matnini qaytar.",
+            "\nSUHBAT TARIXI:",
+        ]
+        for entry in history:
+            role = "Abdulloh" if entry["role"] == "assistant" else "Suhbatdosh"
+            content = " ".join(entry["content"].split())[:400]
+            lines.append(f"{role}: {content}")
+        prompt = "\n".join(lines)
+        # The provided API accepts a GET ?text= parameter; keep the URL bounded.
+        prompt = prompt[-5000:]
+        try:
+            async with self._http.get(
+                self._ai_api_url,
+                params={"text": prompt},
+                headers={"Accept": "application/json, text/plain, */*"},
+            ) as response:
+                body = await response.text()
+                if response.status != 200:
+                    logger.error(
+                        "User-provided AI API request failed",
+                        extra={"status": response.status},
+                    )
+                    raise RuntimeError(f"AI API request failed ({response.status})")
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning("User-provided AI API connection failed: %s", type(exc).__name__)
+            raise RuntimeError("AI API is temporarily unavailable") from None
+
+        answer = self._extract_api_answer(body)
+        if not answer:
+            raise RuntimeError("AI API returned an empty or unrecognised response")
+        answer = answer[:4000]
+        self._append_history(chat_id, "assistant", answer)
+        return answer
+
+    @staticmethod
+    def _extract_api_answer(body: str) -> str:
+        """Accept plain text or common JSON response shapes from the free endpoint."""
+        raw = body.strip()
+        if not raw:
+            return ""
+        try:
+            payload: Any = json.loads(raw)
+        except json.JSONDecodeError:
+            looks_like_html = raw.startswith("<") and (
+                "<html" in raw[:500].lower() or "<!doctype" in raw[:500].lower()
+            )
+            if looks_like_html:
+                return ""
+            return raw
+
+        def extract(value: Any) -> str:
+            if isinstance(value, str):
+                return value.strip()
+            if isinstance(value, list):
+                for item in value:
+                    found = extract(item)
+                    if found:
+                        return found
+            if isinstance(value, dict):
+                choices = value.get("choices")
+                if isinstance(choices, list) and choices:
+                    first = choices[0]
+                    if isinstance(first, dict):
+                        message = first.get("message")
+                        if isinstance(message, dict):
+                            found = extract(message.get("content"))
+                            if found:
+                                return found
+                        found = extract(first.get("text"))
+                        if found:
+                            return found
+                response_keys = (
+                    "answer", "response", "reply", "text", "output",
+                    "content", "result", "data",
+                )
+                for key in response_keys:
+                    if key in value:
+                        found = extract(value[key])
+                        if found:
+                            return found
+            return ""
+
+        return extract(payload)
+
+    def _append_history(self, chat_id: int, role: str, text: str) -> None:
+        history = self._history.setdefault(chat_id, [])
+        history.append({"role": role, "content": text[:4000]})
+        if len(history) > 20:
+            del history[:-20]
 
     async def _handle_control_message(self, message: dict[str, Any]) -> None:
         sender = message.get("from") or {}
@@ -298,7 +416,15 @@ class TelegramBusinessBot:
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
-                reply = f"Avtomatik javob: {status}. Kechikish: {self._delay_seconds // 60} daqiqa."
+                ai_status = (
+                    "Bepul AI API manzili sozlangan"
+                    if self.ai_configured
+                    else "AI API manzili yo‘q"
+                )
+                reply = (
+                    f"Avtomatik javob: {status}. {ai_status}. "
+                    f"Kechikish: {self._delay_seconds // 60} daqiqa."
+                )
             else:
                 reply = "Buyruqlar: /auto on, /auto off, /auto status"
         else:
