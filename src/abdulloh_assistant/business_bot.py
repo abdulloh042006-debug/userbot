@@ -334,7 +334,10 @@ class TelegramBusinessBot:
         try:
             payload: Any = json.loads(raw)
         except json.JSONDecodeError:
-            if raw.startswith("<") and ("<html" in raw[:500].lower() or "<!doctype" in raw[:500].lower()):
+            looks_like_html = raw.startswith("<") and (
+                "<html" in raw[:500].lower() or "<!doctype" in raw[:500].lower()
+            )
+            if looks_like_html:
                 return ""
             return raw
 
@@ -359,7 +362,11 @@ class TelegramBusinessBot:
                         found = extract(first.get("text"))
                         if found:
                             return found
-                for key in ("answer", "response", "reply", "text", "output", "content", "result", "data"):
+                response_keys = (
+                    "answer", "response", "reply", "text", "output",
+                    "content", "result", "data",
+                )
+                for key in response_keys:
                     if key in value:
                         found = extract(value[key])
                         if found:
@@ -409,7 +416,11 @@ class TelegramBusinessBot:
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
-                ai_status = "Bepul AI API manzili sozlangan" if self.ai_configured else "AI API manzili yo‘q"
+                ai_status = (
+                    "Bepul AI API manzili sozlangan"
+                    if self.ai_configured
+                    else "AI API manzili yo‘q"
+                )
                 reply = (
                     f"Avtomatik javob: {status}. {ai_status}. "
                     f"Kechikish: {self._delay_seconds // 60} daqiqa."
