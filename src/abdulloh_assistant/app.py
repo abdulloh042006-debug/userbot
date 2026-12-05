@@ -84,12 +84,7 @@ async def run() -> None:
                     settings.owner_telegram_id,
                     settings.reply_reminder_delay_seconds,
                     auto_state,
-                    deepseek_api_key=(
-                        settings.deepseek_api_key.get_secret_value()
-                        if settings.deepseek_api_key is not None
-                        else None
-                    ),
-                    deepseek_model=settings.deepseek_model,
+                    ai_api_url=settings.ai_api_url,
                 )
                 await business_bot.start()
             else:
@@ -172,9 +167,9 @@ async def run() -> None:
                     status = "ON" if auto_state.is_enabled() else "OFF"
                     connection = "ulangan" if business_bot is not None else "ulanmagan"
                     ai_status = (
-                        "DeepSeek tayyor"
+                        "Siz bergan bepul AI API tayyor"
                         if business_bot is not None and business_bot.ai_configured
-                        else "DeepSeek API kaliti sozlanmagan"
+                        else "AI API ulanmagan"
                     )
                     reply = (
                         f"Automatic replies: {status}. "
