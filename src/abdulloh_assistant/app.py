@@ -167,7 +167,7 @@ async def run() -> None:
                     status = "ON" if auto_state.is_enabled() else "OFF"
                     connection = "ulangan" if business_bot is not None else "ulanmagan"
                     ai_status = (
-                        "Siz bergan bepul AI API tayyor"
+                        "Bepul AI API manzili sozlangan"
                         if business_bot is not None and business_bot.ai_configured
                         else "AI API ulanmagan"
                     )
