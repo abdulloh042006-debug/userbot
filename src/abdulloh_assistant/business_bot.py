@@ -372,7 +372,11 @@ class TelegramBusinessBot:
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
-                reply = f"Avtomatik javob: {status}. Kechikish: {self._delay_seconds // 60} daqiqa."
+                ai_status = "DeepSeek tayyor" if self.ai_configured else "DeepSeek API kaliti sozlanmagan"
+                reply = (
+                    f"Avtomatik javob: {status}. {ai_status}. "
+                    f"Kechikish: {self._delay_seconds // 60} daqiqa."
+                )
             else:
                 reply = "Buyruqlar: /auto on, /auto off, /auto status"
         else:
