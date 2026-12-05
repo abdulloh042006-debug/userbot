@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Any
@@ -43,15 +44,13 @@ class TelegramBusinessBot:
         delay_seconds: int,
         auto_reply_state: AutoReplyState,
         *,
-        deepseek_api_key: str | None,
-        deepseek_model: str,
+        ai_api_url: str,
     ) -> None:
         self._token = token
         self._owner_id = owner_telegram_id
         self._delay_seconds = delay_seconds
         self._state = auto_reply_state
-        self._deepseek_api_key = deepseek_api_key
-        self._deepseek_model = deepseek_model
+        self._ai_api_url = ai_api_url.strip()
         self._history: dict[int, list[dict[str, str]]] = {}
         self._http: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
@@ -65,7 +64,7 @@ class TelegramBusinessBot:
 
     @property
     def ai_configured(self) -> bool:
-        return bool(self._deepseek_api_key)
+        return bool(self._ai_api_url)
 
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=35, connect=10)
@@ -223,7 +222,7 @@ class TelegramBusinessBot:
             return
         if sender.get("is_bot", False) or message.get("sender_business_bot"):
             return
-        if not text or not self._deepseek_api_key:
+        if not text or not self._ai_api_url:
             return
 
         connection = await self._get_connection(connection_id)
@@ -280,56 +279,94 @@ class TelegramBusinessBot:
         )
 
     async def _generate_reply(self, chat_id: int) -> str:
-        """Generate a chat-specific reply; message text is sent only to DeepSeek."""
-        if self._http is None or not self._deepseek_api_key:
-            raise RuntimeError("DeepSeek API is not configured")
-        history = self._history.get(chat_id, [])[-16:]
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "Siz Abdulloh nomidan Telegram suhbatiga javob yozadigan yordamchisiz. "
-                    "Suhbat kontekstini diqqat bilan hisobga oling. Faqat oxirgi xabarga "
-                    "mos, tabiiy va qisqa javob yozing. Suhbatdosh qaysi tilda yozsa, "
-                    "o‘sha tilda javob bering. O‘zingizni Abdulloh deb tanishtirmang, "
-                    "bilmagan narsangizni to‘qimang, uchrashuv yoki ishni bajarishga "
-                    "va’da bermang. Keraksiz salomlashuvni takrorlamang. Faqat yuboriladigan "
-                    "javob matnini qaytaring."
-                ),
-            },
-            *history,
+        """Use the owner's free text= endpoint with this chat's recent context."""
+        if self._http is None or not self._ai_api_url:
+            raise RuntimeError("AI API endpoint is not configured")
+
+        history = self._history.get(chat_id, [])[-8:]
+        lines = [
+            "Sen Abdulloh uchun Telegram xabarlariga javob tayyorlaydigan yordamchisan.",
+            "Suhbatdagi oxirgi xabarlar mazmunini hisobga ol.",
+            "Suhbatdosh qaysi tilda yozsa, o‘sha tilda javob ber.",
+            "Tabiiy, aniq va qisqa yoz; odatda 1-3 gap yetarli.",
+            "O‘zingni Abdulloh deb tanishtirma, bilmagan narsangni to‘qima,",
+            "bajarilmagan ishni bajardim deb aytma va asossiz va'da berma.",
+            "Faqat yuboriladigan javob matnini qaytar.",
+            "\nSUHBAT TARIXI:",
         ]
-        url = "https://api.deepseek.com/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self._deepseek_api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self._deepseek_model,
-            "messages": messages,
-            "thinking": {"type": "disabled"},
-            "max_tokens": 220,
-            "temperature": 0.7,
-            "stream": False,
-        }
-        async with self._http.post(url, headers=headers, json=payload) as response:
-            data = await response.json(content_type=None)
-            if response.status != 200:
-                logger.error(
-                    "DeepSeek API request failed",
-                    extra={"status": response.status},
-                )
-                raise RuntimeError(f"DeepSeek API request failed ({response.status})")
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or not choices:
-            raise RuntimeError("DeepSeek returned no choices")
-        message = choices[0].get("message") or {}
-        answer = str(message.get("content") or "").strip()
+        for entry in history:
+            role = "Abdulloh" if entry["role"] == "assistant" else "Suhbatdosh"
+            content = " ".join(entry["content"].split())[:400]
+            lines.append(f"{role}: {content}")
+        prompt = "\n".join(lines)
+        # The provided API accepts a GET ?text= parameter; keep the URL bounded.
+        prompt = prompt[-5000:]
+        try:
+            async with self._http.get(
+                self._ai_api_url,
+                params={"text": prompt},
+                headers={"Accept": "application/json, text/plain, */*"},
+            ) as response:
+                body = await response.text()
+                if response.status != 200:
+                    logger.error(
+                        "User-provided AI API request failed",
+                        extra={"status": response.status},
+                    )
+                    raise RuntimeError(f"AI API request failed ({response.status})")
+        except (TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning("User-provided AI API connection failed: %s", type(exc).__name__)
+            raise RuntimeError("AI API is temporarily unavailable") from None
+
+        answer = self._extract_api_answer(body)
         if not answer:
-            raise RuntimeError("DeepSeek returned an empty answer")
+            raise RuntimeError("AI API returned an empty or unrecognised response")
         answer = answer[:4000]
         self._append_history(chat_id, "assistant", answer)
         return answer
+
+    @staticmethod
+    def _extract_api_answer(body: str) -> str:
+        """Accept plain text or common JSON response shapes from the free endpoint."""
+        raw = body.strip()
+        if not raw:
+            return ""
+        try:
+            payload: Any = json.loads(raw)
+        except json.JSONDecodeError:
+            if raw.startswith("<") and ("<html" in raw[:500].lower() or "<!doctype" in raw[:500].lower()):
+                return ""
+            return raw
+
+        def extract(value: Any) -> str:
+            if isinstance(value, str):
+                return value.strip()
+            if isinstance(value, list):
+                for item in value:
+                    found = extract(item)
+                    if found:
+                        return found
+            if isinstance(value, dict):
+                choices = value.get("choices")
+                if isinstance(choices, list) and choices:
+                    first = choices[0]
+                    if isinstance(first, dict):
+                        message = first.get("message")
+                        if isinstance(message, dict):
+                            found = extract(message.get("content"))
+                            if found:
+                                return found
+                        found = extract(first.get("text"))
+                        if found:
+                            return found
+                for key in ("answer", "response", "reply", "text", "output", "content", "result", "data"):
+                    if key in value:
+                        found = extract(value[key])
+                        if found:
+                            return found
+            return ""
+
+        return extract(payload)
 
     def _append_history(self, chat_id: int, role: str, text: str) -> None:
         history = self._history.setdefault(chat_id, [])
@@ -372,7 +409,7 @@ class TelegramBusinessBot:
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
-                ai_status = "DeepSeek tayyor" if self.ai_configured else "DeepSeek API kaliti sozlanmagan"
+                ai_status = "Bepul AI API tayyor" if self.ai_configured else "AI API manzili yo‘q"
                 reply = (
                     f"Avtomatik javob: {status}. {ai_status}. "
                     f"Kechikish: {self._delay_seconds // 60} daqiqa."
