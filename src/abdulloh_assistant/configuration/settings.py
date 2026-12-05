@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     telegram_api_hash: SecretStr
     owner_telegram_id: int = Field(gt=0)
     bot_token: SecretStr | None = None
+    deepseek_api_key: SecretStr | None = None
+    deepseek_model: Literal["deepseek-flash", "deepseek-v4-pro"] = "deepseek-flash"
 
     # Infrastructure.
     database_url: SecretStr
