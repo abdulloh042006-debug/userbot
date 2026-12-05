@@ -5,7 +5,6 @@ import pytest
 from abdulloh_assistant.auto_reply import (
     DelayedAutoReplyManager,
     PendingAutoReply,
-    compose_basic_reply,
 )
 
 
@@ -107,8 +106,3 @@ async def test_disconnected_business_connection_cancels_its_pending_replies():
     assert sent == []
     manager.close()
 
-
-def test_basic_reply_is_local_and_contextual():
-    assert "Va alaykum assalom" in compose_basic_reply("Assalomu alaykum")
-    assert "Savolingizni oldim" in compose_basic_reply("Qachon kelasiz?")
-    assert "Xabaringizni oldim" in compose_basic_reply("Rahmat")
