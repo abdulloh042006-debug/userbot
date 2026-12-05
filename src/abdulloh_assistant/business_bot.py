@@ -409,7 +409,7 @@ class TelegramBusinessBot:
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
-                ai_status = "Bepul AI API tayyor" if self.ai_configured else "AI API manzili yo‘q"
+                ai_status = "Bepul AI API manzili sozlangan" if self.ai_configured else "AI API manzili yo‘q"
                 reply = (
                     f"Avtomatik javob: {status}. {ai_status}. "
                     f"Kechikish: {self._delay_seconds // 60} daqiqa."
