@@ -13,7 +13,6 @@ from abdulloh_assistant.auto_reply import (
     AutoReplyState,
     DelayedAutoReplyManager,
     PendingAutoReply,
-    compose_basic_reply,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,11 +42,17 @@ class TelegramBusinessBot:
         owner_telegram_id: int,
         delay_seconds: int,
         auto_reply_state: AutoReplyState,
+        *,
+        deepseek_api_key: str | None,
+        deepseek_model: str,
     ) -> None:
         self._token = token
         self._owner_id = owner_telegram_id
         self._delay_seconds = delay_seconds
         self._state = auto_reply_state
+        self._deepseek_api_key = deepseek_api_key
+        self._deepseek_model = deepseek_model
+        self._history: dict[int, list[dict[str, str]]] = {}
         self._http: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -57,6 +62,10 @@ class TelegramBusinessBot:
             self._send_business_reply,
             self._state.is_enabled,
         )
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self._deepseek_api_key)
 
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=35, connect=10)
@@ -202,13 +211,19 @@ class TelegramBusinessBot:
             or chat.get("type") != "private"
             or not isinstance(chat_id, int)
             or not isinstance(sender_id, int)
-            or sender_id == self._owner_id
-            or sender.get("is_bot", False)
         ):
             return
 
         text = str(message.get("text") or message.get("caption") or "").strip()
-        if not text:
+        if sender_id == self._owner_id:
+            # A manual owner reply must cancel the pending AI response for this chat.
+            self.reply_manager.cancel(chat_id)
+            if text:
+                self._append_history(chat_id, "assistant", text)
+            return
+        if sender.get("is_bot", False) or message.get("sender_business_bot"):
+            return
+        if not text or not self._deepseek_api_key:
             return
 
         connection = await self._get_connection(connection_id)
@@ -230,6 +245,7 @@ class TelegramBusinessBot:
             for part in (sender.get("first_name"), sender.get("last_name"))
             if part
         )
+        self._append_history(chat_id, "user", text)
         item = PendingAutoReply(
             connection_id=connection_id,
             chat_id=chat_id,
@@ -255,13 +271,71 @@ class TelegramBusinessBot:
             {
                 "business_connection_id": item.connection_id,
                 "chat_id": item.chat_id,
-                "text": compose_basic_reply(item.text),
+                "text": await self._generate_reply(item.chat_id),
             },
         )
         logger.info(
             "Business auto-reply sent",
             extra={"chat_id": item.chat_id, "message_id": item.message_id},
         )
+
+    async def _generate_reply(self, chat_id: int) -> str:
+        """Generate a chat-specific reply; message text is sent only to DeepSeek."""
+        if self._http is None or not self._deepseek_api_key:
+            raise RuntimeError("DeepSeek API is not configured")
+        history = self._history.get(chat_id, [])[-16:]
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Siz Abdulloh nomidan Telegram suhbatiga javob yozadigan yordamchisiz. "
+                    "Suhbat kontekstini diqqat bilan hisobga oling. Faqat oxirgi xabarga "
+                    "mos, tabiiy va qisqa javob yozing. Suhbatdosh qaysi tilda yozsa, "
+                    "o‘sha tilda javob bering. O‘zingizni Abdulloh deb tanishtirmang, "
+                    "bilmagan narsangizni to‘qimang, uchrashuv yoki ishni bajarishga "
+                    "va’da bermang. Keraksiz salomlashuvni takrorlamang. Faqat yuboriladigan "
+                    "javob matnini qaytaring."
+                ),
+            },
+            *history,
+        ]
+        url = "https://api.deepseek.com/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self._deepseek_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": self._deepseek_model,
+            "messages": messages,
+            "thinking": {"type": "disabled"},
+            "max_tokens": 220,
+            "temperature": 0.7,
+            "stream": False,
+        }
+        async with self._http.post(url, headers=headers, json=payload) as response:
+            data = await response.json(content_type=None)
+            if response.status != 200:
+                logger.error(
+                    "DeepSeek API request failed",
+                    extra={"status": response.status},
+                )
+                raise RuntimeError(f"DeepSeek API request failed ({response.status})")
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError("DeepSeek returned no choices")
+        message = choices[0].get("message") or {}
+        answer = str(message.get("content") or "").strip()
+        if not answer:
+            raise RuntimeError("DeepSeek returned an empty answer")
+        answer = answer[:4000]
+        self._append_history(chat_id, "assistant", answer)
+        return answer
+
+    def _append_history(self, chat_id: int, role: str, text: str) -> None:
+        history = self._history.setdefault(chat_id, [])
+        history.append({"role": role, "content": text[:4000]})
+        if len(history) > 20:
+            del history[:-20]
 
     async def _handle_control_message(self, message: dict[str, Any]) -> None:
         sender = message.get("from") or {}
