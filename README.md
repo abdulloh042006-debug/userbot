@@ -91,3 +91,15 @@ consent, or prove end-to-end delivery in a real chat. Successful verification ex
 15 minutes or on restart; a failed new test immediately clears it. Private chat opt-in and
 opt-out acknowledge a successful state change once, when delivery is still allowed. Opt-out
 always cancels replies and removes local memory even if its confirmation cannot be sent.
+
+### Trace a Telegram request without reading message contents
+
+At the default INFO log level, `Userbot request` events carry a UTC timestamp,
+a random per-request reference, route (`business` or owner `control`), and stage.
+Filter by the reference to distinguish `received` from `reply_sent` or a block
+such as `ai_not_configured`, `consent_missing`, `cancelled`, or `handler_failed`.
+`reply_sent` confirms Telegram returned a message ID, not that a person read it.
+The trace contains no Telegram IDs, text, names, usernames, or credentials. It is
+bounded separately for business and owner traffic. A missing trace by itself is
+not proof that Telegram never delivered a request (e.g. rate limit, log retention,
+ineligible update, or another worker). Do not collect private payloads to debug it.

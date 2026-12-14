@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from abdulloh_assistant.database.models import SystemState
+from abdulloh_assistant.request_trace import RequestTrace, mark
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ class PendingAutoReply:
     sender_name: str
     sender_username: str | None
     text: str
+    trace: RequestTrace | None = None
 
 
 ReplyCallback = Callable[[PendingAutoReply], Awaitable[None]]
@@ -51,25 +53,31 @@ class DelayedAutoReplyManager:
 
     def schedule(self, item: PendingAutoReply, *, delay_seconds: float | None = None) -> None:
         if self._closed or not self._is_enabled():
+            mark(item.trace, "not_scheduled")
             return
         if len(self._pending) >= 128 and item.chat_id not in self._pending:
+            mark(item.trace, "queue_full")
             return
         previous = self._pending.pop(item.chat_id, None)
         if previous is not None:
+            mark(previous[0].trace, "superseded")
             previous[1].cancel()
         delay = self._delay_seconds if delay_seconds is None else max(0.0, delay_seconds)
         task = asyncio.create_task(self._deliver(item, delay))
         self._pending[item.chat_id] = (item, task)
+        mark(item.trace, "scheduled")
 
     def cancel(self, chat_id: int) -> None:
         pending = self._pending.pop(chat_id, None)
         if pending is not None:
+            mark(pending[0].trace, "cancelled")
             pending[1].cancel()
 
     def cancel_connection(self, connection_id: str) -> None:
         for chat_id, (item, task) in tuple(self._pending.items()):
             if item.connection_id == connection_id:
                 self._pending.pop(chat_id, None)
+                mark(item.trace, "cancelled")
                 task.cancel()
 
     def cancel_if_deleted(self, chat_id: int, message_ids: set[int]) -> None:
@@ -78,7 +86,8 @@ class DelayedAutoReplyManager:
             self.cancel(chat_id)
 
     def clear(self) -> None:
-        for _, task in self._pending.values():
+        for item, task in self._pending.values():
+            mark(item.trace, "cancelled")
             task.cancel()
         self._pending.clear()
 
@@ -97,12 +106,14 @@ class DelayedAutoReplyManager:
                 or pending[1] is not current
                 or not self._is_enabled()
             ):
+                mark(item.trace, "not_delivered")
                 return
             # Keep pending while generating so an owner reply can cancel in-flight AI.
             await self._send_reply(item)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            mark(item.trace, "reply_failed")
             logger.warning("Business auto-reply failed: %s", type(exc).__name__)
         finally:
             pending = self._pending.get(item.chat_id)

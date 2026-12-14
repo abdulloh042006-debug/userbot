@@ -303,3 +303,67 @@ async def test_stale_revocation_erases_without_confirmation(bridge):
         "/ai stop", 3, date=int(time.time()) - 999,
     )})
     assert not mem.allowed("c:100") and send.await_count == 0
+
+
+def recorded_stages(caplog, route):
+    records = [r for r in caplog.records if getattr(r, "request_route", None) == route]
+    return [r.request_stage for r in records], {r.request_ref for r in records}
+
+
+async def test_received_without_provider_and_owner_control_are_separate(bridge, caplog):
+    bot, _, decide, send, _ = bridge
+    bot._provider = None
+    with caplog.at_level("INFO", logger="abdulloh_assistant.request_trace"):
+        await bot._handle_update({"business_message": incoming("private-blue-phrase", 3)})
+        await bot._handle_update({"message": incoming("/auto status", 4, chat=99)})
+    business, first = recorded_stages(caplog, "business")
+    controls, second = recorded_stages(caplog, "control")
+    assert business == ["received", "ai_not_configured"]
+    assert controls == ["received", "reply_sent"]
+    assert len(first) == len(second) == 1 and first.isdisjoint(second)
+    assert decide.await_count == 0 and send.await_count == 1
+    assert "sozlanmagan" in send.await_args.args[1]["text"]
+    assert "private-blue-phrase" not in repr([r.__dict__ for r in caplog.records])
+
+
+async def test_traced_business_routes_include_consent_and_actual_send(bridge, caplog):
+    bot, _, _, send, _ = bridge
+    with caplog.at_level("INFO", logger="abdulloh_assistant.request_trace"):
+        await bot._handle_update({"business_message": incoming("Salom, ranglar bormi?", 8, 200)})
+    ignored, ignored_refs = recorded_stages(caplog, "business")
+    assert ignored == ["received", "consent_missing"] and send.await_count == 0
+    caplog.clear()
+    await agree(bot)
+    with caplog.at_level("INFO", logger="abdulloh_assistant.request_trace"):
+        await bot._handle_update({"business_message": incoming("Sariq rang ham bormi?", 9)})
+        await asyncio.sleep(0.07)
+    trace, sent_refs = recorded_stages(caplog, "business")
+    assert trace == ["received", "scheduled", "ai_requested", "reply_sent"]
+    assert len(sent_refs) == 1 and sent_refs.isdisjoint(ignored_refs)
+    assert send.await_count == 1
+
+
+async def test_traced_provider_failure_does_not_log_input_or_reply(bridge, caplog):
+    bot, _, decide, send, _ = bridge
+    await agree(bot)
+    decide.side_effect = ProviderUnavailable("private-provider-error-detail")
+    with caplog.at_level("INFO", logger="abdulloh_assistant.request_trace"):
+        await bot._handle_update({"business_message": incoming("dummy private phrase", 11)})
+        await asyncio.sleep(0.06)
+    trace, refs = recorded_stages(caplog, "business")
+    assert trace == ["received", "scheduled", "ai_requested", "ai_failed"]
+    assert len(refs) == 1 and send.await_count == 0
+    log_records = repr([r.__dict__ for r in caplog.records])
+    assert "dummy private phrase" not in log_records
+    assert "private-provider-error-detail" not in log_records
+
+
+async def test_control_failure_is_traced_without_claiming_delivery(bridge, caplog):
+    bot, _, _, send, _ = bridge
+    send.side_effect = TimeoutError("dummy-timeout-contains-token")
+    with caplog.at_level("INFO", logger="abdulloh_assistant.request_trace"):
+        with pytest.raises(TimeoutError):
+            await bot._handle_update({"message": incoming("/auto status", 12, chat=99)})
+    trace, refs = recorded_stages(caplog, "control")
+    assert trace == ["received", "handler_failed"] and len(refs) == 1
+    assert "dummy-timeout-contains-token" not in repr([r.__dict__ for r in caplog.records])

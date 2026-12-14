@@ -24,6 +24,7 @@ from abdulloh_assistant.reply_policy import (
     requires_review,
 )
 from abdulloh_assistant.reply_provider import OllamaProvider, ProviderUnavailable
+from abdulloh_assistant.request_trace import RequestTrace, RequestTraces, mark
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class TelegramBusinessBot:
         self._notices: deque[float] = deque(maxlen=10)
         self._reviewed: dict[str, float] = {}
         self._last_prune = 0.0
+        self._traces = RequestTraces()
         self._last_health_attempt: float | None = None
         self._health_verified: float | None = None
         self._http: aiohttp.ClientSession | None = None
@@ -191,9 +193,21 @@ class TelegramBusinessBot:
 
         message = update.get("business_message") or update.get("edited_business_message")
         if isinstance(message, dict):
-            await self._handle_business_message(
-                message, edited="edited_business_message" in update
+            edited = "edited_business_message" in update
+            sender = message.get("from") or {}
+            chat = message.get("chat") or {}
+            trace = (
+                self._traces.begin("business")
+                if not edited and isinstance(message.get("text"), str)
+                and chat.get("type") == "private" and sender.get("id") != self._owner_id
+                and not sender.get("is_bot") and not message.get("sender_business_bot")
+                else None
             )
+            try:
+                await self._handle_business_message(message, edited=edited, trace=trace)
+            except Exception:
+                mark(trace, "handler_failed")
+                raise
             return
 
         deleted = update.get("deleted_business_messages")
@@ -211,7 +225,21 @@ class TelegramBusinessBot:
 
         control_message = update.get("message")
         if isinstance(control_message, dict):
-            await self._handle_control_message(control_message)
+            sender = control_message.get("from") or {}
+            chat = control_message.get("chat") or {}
+            text = control_message.get("text")
+            tokens = text.strip().split(maxsplit=1) if isinstance(text, str) else []
+            trace = (
+                self._traces.begin("control")
+                if sender.get("id") == self._owner_id and chat.get("type") == "private"
+                and tokens and tokens[0].split("@", maxsplit=1)[0].lower() == "/auto"
+                else None
+            )
+            try:
+                await self._handle_control_message(control_message, trace=trace)
+            except Exception:
+                mark(trace, "handler_failed")
+                raise
 
     async def _get_connection(self, connection_id: str) -> dict[str, Any] | None:
         cached = self._connections.get(connection_id)
@@ -238,7 +266,7 @@ class TelegramBusinessBot:
         )
 
     async def _handle_business_message(
-        self, message: dict[str, Any], *, edited: bool = False
+        self, message: dict[str, Any], *, edited: bool = False, trace: RequestTrace | None = None
     ) -> None:
         connection_id = str(message.get("business_connection_id", ""))
         chat = message.get("chat") or {}
@@ -252,6 +280,7 @@ class TelegramBusinessBot:
             or sender.get("is_bot") or message.get("sender_business_bot")
             or message.get("via_bot") or message.get("via_business_bot")
         ):
+            mark(trace, "ignored_invalid_update")
             return
         scope = self._scope(connection_id, chat_id)
         text = str(message.get("text") or "").strip()
@@ -272,12 +301,14 @@ class TelegramBusinessBot:
                 self._memory.add(scope, ident, "owner", text, sent_at=date)
             return
         if sender_id != chat_id:
+            mark(trace, "ignored_sender")
             return
         command = normalized(text)
         remaining = self._delay_seconds - (time.time() - date)
         if not edited and command == "/ai stop":
             self.reply_manager.cancel(chat_id)
             changed = self._memory.erase(scope)
+            mark(trace, "consent_revoked" if changed else "nothing_to_revoke")
             # Removal never depends on a provider, Telegram connection, or successful ack.
             if (
                 changed and remaining > 0
@@ -293,9 +324,17 @@ class TelegramBusinessBot:
             self.reply_manager.cancel(chat_id)
             self._memory.delete(scope, {ident})
             return
-        if remaining <= 0 or not self._state.is_enabled() or self._provider is None:
+        if remaining <= 0:
+            mark(trace, "stale")
+            return
+        if not self._state.is_enabled():
+            mark(trace, "disabled")
+            return
+        if self._provider is None:
+            mark(trace, "ai_not_configured")
             return
         if not self._can_reply(await self._get_connection(connection_id)):
+            mark(trace, "missing_reply_right")
             return
         if command == "/ai info":
             now = time.monotonic()
@@ -305,22 +344,30 @@ class TelegramBusinessBot:
             self._notices.append(now)
             await self._send_text(connection_id, chat_id, NOTICE, ident)
             self._memory.notice(scope)
+            mark(trace, "consent_notice_sent")
             return
         if command == "/ai agree":
             if self._memory.agree(scope):
+                mark(trace, "consent_recorded")
                 await self._ack_consent(connection_id, chat_id, ident, enabled=True)
             return
         if not self._memory.allowed(scope):
+            mark(trace, "consent_missing")
             return
         self.reply_manager.cancel(chat_id)
         if not text or text.startswith(("/", "🤖")):
+            mark(trace, "ignored_non_conversation")
             return
-        item = PendingAutoReply(connection_id, chat_id, ident, "", None, text[:600])
+        item = PendingAutoReply(connection_id, chat_id, ident, "", None, text[:600], trace)
         if message.get("forward_origin") or requires_review(text):
             await self._request_review(item)
             return
         self._memory.add(scope, ident, "contact", text, sent_at=date)
-        if no_reply_needed(text) or self._memory.recently_replied(scope, ident):
+        if no_reply_needed(text):
+            mark(trace, "reply_not_needed")
+            return
+        if self._memory.recently_replied(scope, ident):
+            mark(trace, "duplicate_or_rate_limited")
             return
         self.reply_manager.schedule(item, delay_seconds=remaining)
 
@@ -373,6 +420,7 @@ class TelegramBusinessBot:
 
     async def _request_review(self, item: PendingAutoReply) -> None:
         scope = self._scope(item.connection_id, item.chat_id)
+        mark(item.trace, "owner_review_required")
         now = time.monotonic()
         self._reviewed = {k: t for k, t in self._reviewed.items() if now - t < 3600}
         if scope in self._reviewed or len(self._reviewed) >= 10:
@@ -411,11 +459,14 @@ class TelegramBusinessBot:
             return
         history = self._memory.history(scope)
         if not history or history[-1] != {"role": "contact", "text": item.text}:
+            mark(item.trace, "no_current_context")
             return
         now = time.monotonic()
         if len(self._attempts) == self._attempts.maxlen and now - self._attempts[0] < 3600:
+            mark(item.trace, "ai_rate_limit")
             return
         self._attempts.append(now)
+        mark(item.trace, "ai_requested")
         try:
             notes = self._memory.relevant_notes(scope, item.text)
             if notes:
@@ -423,6 +474,7 @@ class TelegramBusinessBot:
             else:
                 decision = await self._provider.decide(self._http, history)
         except ProviderUnavailable:
+            mark(item.trace, "ai_failed")
             logger.warning("AI unavailable; automatic reply skipped")
             return
         if (
@@ -434,17 +486,24 @@ class TelegramBusinessBot:
             await self._request_review(item)
             return
         if decision.action != "reply":
+            mark(item.trace, "model_skipped")
             return
         if not self._memory.reserve(scope, item.message_id, normalized(decision.text)):
+            mark(item.trace, "duplicate_or_rate_limited")
             return
         result = await self._send_text(
             item.connection_id, item.chat_id, f"{DISCLOSURE}\n{decision.text}", item.message_id
         )
         if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            mark(item.trace, "reply_sent")
             self._memory.add(scope, result["message_id"], "bot", decision.text)
-        logger.info("Disclosed business auto-reply sent")
+            logger.info("Disclosed business auto-reply sent")
+        else:
+            mark(item.trace, "reply_unconfirmed")
 
-    async def _handle_control_message(self, message: dict[str, Any]) -> None:
+    async def _handle_control_message(
+        self, message: dict[str, Any], *, trace: RequestTrace | None = None,
+    ) -> None:
         sender = message.get("from") or {}
         chat = message.get("chat") or {}
         if (
@@ -489,7 +548,9 @@ class TelegramBusinessBot:
                 reply = "Buyruqlar: /auto on, /auto off, /auto status, /auto check"
         else:
             return
-        await self._call(
+        result = await self._call(
             "sendMessage",
             {"chat_id": chat["id"], "text": reply},
         )
+        mark(trace, "reply_sent" if isinstance(result, dict)
+             and isinstance(result.get("message_id"), int) else "reply_unconfirmed")
