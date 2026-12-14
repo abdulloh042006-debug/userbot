@@ -12,11 +12,17 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from abdulloh_assistant.reply_policy import memory_keywords, memory_note
+
 logger = logging.getLogger(__name__)
 HISTORY_TTL = 7 * 86400
 CONSENT_TTL = 30 * 86400
 NOTICE_TTL = 3600
 HISTORY_COUNT = 12
+NOTE_COUNT = 24
+RELEVANT_NOTE_COUNT = 3
+MEMORY_VERSION = 2
+DELETION_COUNT = 256
 
 
 class ReplyMemory:
@@ -39,6 +45,13 @@ class ReplyMemory:
                     scope TEXT, id INTEGER, role TEXT, body BLOB, at REAL,
                     PRIMARY KEY(scope, id)
                 );
+                CREATE TABLE IF NOT EXISTS notes (
+                    scope TEXT, id INTEGER, role TEXT, body BLOB, at REAL,
+                    PRIMARY KEY(scope, id)
+                );
+                CREATE TABLE IF NOT EXISTS deleted (
+                    scope TEXT, id INTEGER, at REAL, PRIMARY KEY(scope, id)
+                );
                 CREATE TABLE IF NOT EXISTS throttle (
                     scope TEXT PRIMARY KEY, id INTEGER, at REAL, signature BLOB
                 );
@@ -46,6 +59,15 @@ class ReplyMemory:
                     scope TEXT PRIMARY KEY, count INTEGER, at REAL
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if not any(row[1] == "accepted" for row in db.execute("PRAGMA table_info(consent)")):
+                db.execute("ALTER TABLE consent ADD COLUMN accepted INTEGER NOT NULL DEFAULT 0")
+            if db.execute("PRAGMA user_version").fetchone()[0] < MEMORY_VERSION:
+                # Earlier notices promised recent context only. Do not repurpose it.
+                db.execute("DELETE FROM consent")
+                db.execute("DELETE FROM history")
+                db.execute("DELETE FROM notes")
+                db.execute(f"PRAGMA user_version={MEMORY_VERSION}")
         self.prune()
 
     @contextmanager
@@ -58,9 +80,18 @@ class ReplyMemory:
         now = time.time()
         with self._db() as db:
             db.execute("DELETE FROM consent WHERE max(expires, notice + ?) <= ?", (NOTICE_TTL, now))
+            expiry = (now - HISTORY_TTL, now)
             db.execute(
                 "DELETE FROM history WHERE at <= ? OR scope NOT IN "
-                "(SELECT scope FROM consent WHERE expires > ?)", (now - HISTORY_TTL, now),
+                "(SELECT scope FROM consent WHERE expires > ?)", expiry,
+            )
+            db.execute(
+                "DELETE FROM notes WHERE at <= ? OR scope NOT IN "
+                "(SELECT scope FROM consent WHERE expires > ?)", expiry,
+            )
+            db.execute(
+                "DELETE FROM deleted WHERE at <= ? OR scope NOT IN "
+                "(SELECT scope FROM consent WHERE expires > ?)", expiry,
             )
             db.execute("DELETE FROM throttle WHERE at <= ?", (now - HISTORY_TTL,))
             db.execute("DELETE FROM burst WHERE at <= ?", (now - HISTORY_TTL,))
@@ -73,17 +104,22 @@ class ReplyMemory:
     def notice(self, scope: str) -> None:
         with self._db() as db:
             db.execute(
-                "INSERT INTO consent VALUES (?, ?, 0) "
+                "INSERT INTO consent(scope,notice,expires) VALUES (?, ?, 0) "
                 "ON CONFLICT(scope) DO UPDATE SET notice=excluded.notice", (scope, time.time()),
             )
 
     def agree(self, scope: str) -> bool:
         with self._db() as db:
             now = time.time()
-            return db.execute(
-                "UPDATE consent SET expires=?, notice=0 WHERE scope=? AND notice > ?",
-                (now + CONSENT_TTL, scope, now - NOTICE_TTL),
+            db.execute("BEGIN IMMEDIATE")
+            agreed = db.execute(
+                "UPDATE consent SET expires=?, notice=0, accepted=? "
+                "WHERE scope=? AND notice > ? AND expires<=?",
+                (now + CONSENT_TTL, int(now), scope, now - NOTICE_TTL, now),
             ).rowcount == 1
+            if agreed:
+                self._clear_notes(db, scope)
+            return agreed
 
     def allowed(self, scope: str) -> bool:
         with self._db() as db:
@@ -95,7 +131,7 @@ class ReplyMemory:
     def erase(self, scope: str) -> None:
         with self._db() as db:
             db.execute("DELETE FROM consent WHERE scope=?", (scope,))
-            db.execute("DELETE FROM history WHERE scope=?", (scope,))
+            self._clear_notes(db, scope)
             db.execute("UPDATE throttle SET signature=? WHERE scope=?", (b"", scope))
             db.execute("DELETE FROM burst WHERE scope=?", (scope,))
             # Keep message id/time only to suppress Telegram replay.
@@ -107,28 +143,113 @@ class ReplyMemory:
                 scope = str(row[0])
                 if scope.startswith(prefix):
                     db.execute("DELETE FROM consent WHERE scope=?", (scope,))
-                    db.execute("DELETE FROM history WHERE scope=?", (scope,))
+                    self._clear_notes(db, scope)
                     db.execute("UPDATE throttle SET signature=? WHERE scope=?", (b"", scope))
                     db.execute("DELETE FROM burst WHERE scope=?", (scope,))
 
-    def add(self, scope: str, ident: int, role: str, text: str) -> None:
-        if not self.allowed(scope):
-            return
+    @staticmethod
+    def _clear_notes(db: sqlite3.Connection, scope: str) -> None:
+        db.execute("DELETE FROM history WHERE scope=?", (scope,))
+        db.execute("DELETE FROM notes WHERE scope=?", (scope,))
+        db.execute("DELETE FROM deleted WHERE scope=?", (scope,))
+
+    def add(
+        self, scope: str, ident: int, role: str, text: str, *, sent_at: int | None = None,
+    ) -> None:
+        now = time.time()
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute(
+                "SELECT 1 FROM consent WHERE scope=? AND expires>? AND accepted<=?",
+                (scope, now, int(now) if sent_at is None else sent_at),
+            ).fetchone():
+                return
+            # Telegram may replay an already-archived message. Keep its original timestamp.
+            if db.execute(
+                "SELECT 1 FROM notes WHERE scope=? AND id=? "
+                "UNION ALL SELECT 1 FROM deleted WHERE scope=? AND id=? LIMIT 1",
+                (scope, ident, scope, ident),
+            ).fetchone():
+                return
             db.execute(
-                "INSERT INTO history VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope, id) "
-                "DO UPDATE SET role=excluded.role,body=excluded.body,at=excluded.at",
-                (scope, ident, role, self._cipher.encrypt(text[:600].encode()), time.time()),
+                "INSERT INTO history VALUES (?, ?, ?, ?, ?) ON CONFLICT(scope, id) DO NOTHING",
+                (
+                    scope, ident, role, self._cipher.encrypt(text[:600].encode()),
+                    now if sent_at is None else min(now, sent_at),
+                ),
+            )
+            evicted = db.execute(
+                "SELECT id,role,body,at FROM history WHERE scope=? "
+                "ORDER BY id DESC LIMIT -1 OFFSET ?", (scope, HISTORY_COUNT),
+            ).fetchall()
+            for old_id, old_role, ciphertext, at in evicted:
+                if at <= now - HISTORY_TTL or old_role not in {"owner", "contact"}:
+                    continue
+                try:
+                    note = memory_note(self._cipher.decrypt(ciphertext).decode())
+                except InvalidToken:
+                    continue
+                if note:
+                    db.execute(
+                        "INSERT OR IGNORE INTO notes VALUES (?, ?, ?, ?, ?)",
+                        (scope, old_id, old_role, self._cipher.encrypt(note.encode()), at),
+                    )
+            db.execute(
+                "DELETE FROM history WHERE scope=? AND (at<=? OR id NOT IN "
+                "(SELECT id FROM history WHERE scope=? ORDER BY id DESC LIMIT ?))",
+                (scope, now - HISTORY_TTL, scope, HISTORY_COUNT),
             )
             db.execute(
-                "DELETE FROM history WHERE scope=? AND id NOT IN "
-                "(SELECT id FROM history WHERE scope=? ORDER BY id DESC LIMIT ?)",
-                (scope, scope, HISTORY_COUNT),
+                "DELETE FROM notes WHERE scope=? AND (at<=? OR id NOT IN "
+                "(SELECT id FROM notes WHERE scope=? ORDER BY id DESC LIMIT ?))",
+                (scope, now - HISTORY_TTL, scope, NOTE_COUNT),
             )
 
     def delete(self, scope: str, ids: set[int]) -> None:
+        now = time.time()
+        pairs = [(scope, ident) for ident in ids]
         with self._db() as db:
-            db.executemany("DELETE FROM history WHERE scope=? AND id=?", [(scope, i) for i in ids])
+            db.execute("BEGIN IMMEDIATE")
+            db.executemany("DELETE FROM history WHERE scope=? AND id=?", pairs)
+            db.executemany("DELETE FROM notes WHERE scope=? AND id=?", pairs)
+            if db.execute(
+                "SELECT 1 FROM consent WHERE scope=? AND expires>?", (scope, now)
+            ).fetchone():
+                db.executemany(
+                    "INSERT OR REPLACE INTO deleted VALUES (?, ?, ?)",
+                    [(scope, ident, now) for ident in ids],
+                )
+                db.execute(
+                    "DELETE FROM deleted WHERE scope=? AND id NOT IN "
+                    "(SELECT id FROM deleted WHERE scope=? ORDER BY at DESC,id DESC LIMIT ?)",
+                    (scope, scope, DELETION_COUNT),
+                )
+
+    def relevant_notes(self, scope: str, query: str) -> list[dict[str, str]]:
+        keywords = memory_keywords(query)
+        if not keywords or not self.allowed(scope):
+            return []
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT id,role,body FROM notes WHERE scope=? AND at>? ORDER BY id DESC",
+                (scope, time.time() - HISTORY_TTL),
+            ).fetchall()
+        matches: list[tuple[int, int, str, str]] = []
+        seen: set[str] = set()
+        for ident, role, ciphertext in rows:
+            try:
+                note = self._cipher.decrypt(ciphertext).decode()
+            except InvalidToken:
+                continue
+            related = keywords & memory_keywords(note)
+            if not related or note.casefold() in seen:
+                continue
+            seen.add(note.casefold())
+            matches.append((len(related), ident, role, note))
+        return [
+            {"role": role, "text": note}
+            for _, _, role, note in sorted(matches, reverse=True)[:RELEVANT_NOTE_COUNT]
+        ]
 
     def history(self, scope: str) -> list[dict[str, str]]:
         if not self.allowed(scope):

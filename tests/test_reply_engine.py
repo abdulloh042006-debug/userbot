@@ -117,6 +117,110 @@ async def test_ollama_wire_contract_and_failure(monkeypatch):
         assert not captured["allow_redirects"]
         assert captured["json"]["stream"] is False
         assert json.loads(captured["json"]["messages"][1]["content"]) == data
+        older = [{"role": "owner", "text": "Avval Registon suratlarini tanlagandik."}]
+        await provider.decide(session, data, older_notes=older)
+        assert json.loads(captured["json"]["messages"][1]["content"]) == {
+            "recent_dialogue": data, "older_unverified_excerpts": older,
+        }
         status = 429
         with pytest.raises(ProviderUnavailable, match="429"):
             await provider.decide(session, data)
+
+
+def test_older_notes_are_short_encrypted_scoped_and_expire(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(reply_memory.time, "time", lambda: now)
+    path = tmp_path / "notes.sqlite3"
+    key = Fernet.generate_key().decode()
+    mem = ReplyMemory(path, key)
+    for scope in ("c:100", "c:101"):
+        mem.notice(scope)
+        assert mem.agree(scope)
+    old = "Registon fotosuratlari kuzgi sayohat mavzusiga mos. Keyin boshqa gap yozildi."
+    mem.add("c:100", 1, "owner", old)
+    mem.add("c:100", 2, "contact", "Registon uchun shaxsiy parolim bahorgi sayohat.")
+    mem.add("c:100", 3, "bot", "Registon uchun avtomatik eslatma tayyorladim.")
+    mem.add("c:100", 4, "contact", "Registon tug‘ilgan kun ma’lumotlarini yashiring.")
+    now += 2 * 86400
+    for i in range(5, 17):
+        mem.add("c:100", i, "contact", f"Yangi mavzu raqami: {i}")
+    mem = ReplyMemory(path, key)
+    assert len(mem.history("c:100")) == 12
+    assert mem.relevant_notes("c:100", "Registon haqida nima degandik?") == [
+        {"role": "owner", "text": old.split(". ")[0] + "."},
+    ]
+    assert mem.relevant_notes("c:100", "Samarqand mehmonxonalari qanday?") == []
+    assert mem.relevant_notes("c:101", "Registon fotosuratlari?") == []
+    assert b"Registon" not in path.read_bytes()
+    now += 5 * 86400 + 1
+    assert not mem.relevant_notes("c:100", "Registon fotosuratlari?")
+    mem.prune()
+    with mem._db() as db:
+        assert db.execute("SELECT count(*) FROM notes").fetchone() == (0,)
+
+
+def test_older_note_bound_deletion_optout_and_connection_revocation(tmp_path):
+    mem = ReplyMemory(tmp_path / "notes.sqlite3", Fernet.generate_key().decode())
+    for scope in ("prefix:100", "prefix:101", "prefix2:1"):
+        mem.notice(scope)
+        assert mem.agree(scope)
+        for i in range(1, 39):
+            label = chr(ord("a") + i % 26)
+            mem.add(scope, i, "contact", f"Registon haqida izoh {label}: tarixiy me'morchilik.")
+    for scope in ("prefix:100", "prefix:101", "prefix2:1"):
+        assert len(mem.relevant_notes(scope, "Registon tarixiy me'morchilik?")) == 3
+    with mem._db() as db:
+        assert db.execute("SELECT count(*) FROM notes WHERE scope='prefix:100'").fetchone() == (24,)
+    prior = mem.relevant_notes("prefix:100", "Registon tarixiy me'morchilik?")[0]
+    mem.delete("prefix:100", {26})
+    mem.add("prefix:100", 26, "contact", prior["text"])  # Simulate Telegram redelivery.
+    assert prior not in mem.relevant_notes("prefix:100", "Registon tarixiy me'morchilik?")
+    mem.erase("prefix:100")
+    assert not mem.relevant_notes("prefix:100", "Registon tarixiy me'morchilik?")
+    mem.erase_connection("prefix")
+    assert not mem.relevant_notes("prefix:101", "Registon tarixiy me'morchilik?")
+    assert mem.relevant_notes("prefix2:1", "Registon tarixiy me'morchilik?")
+    with mem._db() as db:
+        assert db.execute("SELECT DISTINCT scope FROM notes").fetchall() == [("prefix2:1",)]
+
+
+def test_existing_consent_and_preconsent_messages_do_not_carry_forward(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(reply_memory.time, "time", lambda: now)
+    key = Fernet.generate_key().decode()
+    path = tmp_path / "notes.sqlite3"
+    mem = ReplyMemory(path, key)
+    mem.notice("c:100")
+    assert mem.agree("c:100")
+    mem.add("c:100", 4, "contact", "Bu eski rozilik bilan saqlangan.")
+    with mem._db() as db:
+        db.execute("PRAGMA user_version=0")
+    new = ReplyMemory(path, key)
+    assert not new.allowed("c:100")
+    assert not new.history("c:100")
+    assert not new.agree("c:100")
+    new.notice("c:100")
+    assert new.agree("c:100")
+    new.add("c:100", 5, "contact", "Queued before consent", sent_at=now-1)
+    assert not new.history("c:100")
+    new.add("c:100", 6, "contact", "After new consent", sent_at=now)
+    assert ReplyMemory(path, key).history("c:100") == [
+        {"role": "contact", "text": "After new consent"},
+    ]
+
+
+def test_renewing_after_expiry_does_not_recover_unpruned_notes(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    monkeypatch.setattr(reply_memory.time, "time", lambda: now)
+    mem = ReplyMemory(tmp_path / "notes.sqlite3", Fernet.generate_key().decode())
+    mem.notice("c:100")
+    assert mem.agree("c:100")
+    now += 29 * 86400
+    for i in range(1, 15):
+        mem.add("c:100", i, "contact", "Registon qadimiy me'morchilikka boy.")
+    assert mem.relevant_notes("c:100", "Registon qadimiy me'morchilik?")
+    now += 2 * 86400
+    mem.notice("c:100")
+    assert mem.agree("c:100")
+    assert not mem.relevant_notes("c:100", "Registon qadimiy me'morchilik?")
+    assert not mem.history("c:100")

@@ -11,7 +11,7 @@ Personal Telegram assistant connected to the owner's own Telegram profile throug
   and explicitly sends `/ai agree` within one hour in that same chat. Consent expires
   after 30 days. `/ai stop` revokes and clears the chat's context immediately.
   Do not share the control account or import prior Telegram messages.
-- Once enabled, the assistant keeps up to 12 recent non-sensitive messages or replies
+- Once enabled, the assistant keeps up to 12 recent non-sensitive messages or replies and short, locally selected older excerpts
   per chat, encrypted at rest in `DATA_DIR/private_reply/state.sqlite3`; retention is
   seven days and expired state is pruned hourly while running. Opt-outs and Telegram
   deletions purge stored context. Telegram IDs/timestamps used for deduplication also
@@ -69,3 +69,13 @@ Run:
 - ruff check .
 - mypy src
 - pytest -q
+
+### Older context
+
+After explicit consent, the assistant may add up to three relevant, short verbatim excerpts
+from older human messages to the 12 most recent messages in the same chat. It chooses by
+topic words locally, never fetches old Telegram history, and does not save automated replies
+or identifiable sensitive details as older excerpts. Older excerpts are encrypted, limited to
+24 per chat and expire seven days after the original turn. Deleting the original Telegram
+message deletes its excerpt. Opting out with /ai stop or revoking Business access removes that
+memory. Existing users must agree to the updated notice; earlier consent and content are not reused.

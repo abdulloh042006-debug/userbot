@@ -35,13 +35,17 @@ class OllamaProvider:
         self._capacity = asyncio.Semaphore(2)
 
     async def decide(
-        self, session: aiohttp.ClientSession, history: list[dict[str, str]]
+        self, session: aiohttp.ClientSession, history: list[dict[str, str]],
+        *, older_notes: list[dict[str, str]] | None = None,
     ) -> Decision:
+        context: object = history
+        if older_notes:
+            context = {"recent_dialogue": history, "older_unverified_excerpts": older_notes}
         body = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": PROMPT},
-                {"role": "user", "content": json.dumps(history, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
             ],
             "stream": False,
             "think": False,

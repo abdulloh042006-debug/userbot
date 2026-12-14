@@ -185,3 +185,28 @@ async def test_stale_nonprivate_and_wrong_owner_connections_do_not_process(bridg
     await bot._handle_update({"business_message": incoming("Qalaysiz?", 5)})
     await asyncio.sleep(0.03)
     assert send.await_count == decide.await_count == 0
+
+
+async def test_live_update_passes_only_relevant_older_notes_and_deletes_them(bridge):
+    bot, mem, decide, send, _ = bridge
+    await agree(bot)
+    mem.add("c:100", 3, "owner", "Registon me'morchiligi dizaynga ilhom bo‘lgan.")
+    mem.add("c:100", 4, "contact", "Buxoro adabiyoti mavzusi alohida turadi.")
+    for i in range(5, 17):
+        mem.add("c:100", i, "contact", "Rahmat.")
+    await bot._handle_update({"business_message": incoming("Registon dizayni qanday edi?", 30)})
+    await asyncio.sleep(0.05)
+    assert decide.await_args.kwargs["older_notes"] == [
+        {"role": "owner", "text": "Registon me'morchiligi dizaynga ilhom bo‘lgan."},
+    ]
+    assert len(decide.await_args.args[1]) == 12
+    assert send.await_count == 1
+    await bot._handle_update({"deleted_business_messages": {
+        "business_connection_id": "c", "chat": {"id": 100}, "message_ids": [3],
+    }})
+    assert not mem.relevant_notes("c:100", "Registon dizayni?")
+    await bot._handle_update({"business_connection": {
+        "id": "c", "is_enabled": True, "user": {"id": 99}, "rights": {"can_reply": False},
+    }})
+    assert not mem.relevant_notes("c:100", "Buxoro adabiyoti?")
+    assert not mem.allowed("c:100")

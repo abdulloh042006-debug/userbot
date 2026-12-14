@@ -176,7 +176,7 @@ class TelegramBusinessBot:
         if isinstance(connection, dict):
             connection_id = str(connection.get("id", ""))
             if connection_id:
-                if connection.get("is_enabled", False):
+                if self._can_reply(connection):
                     self._connections[connection_id] = connection
                 else:
                     self._connections.pop(connection_id, None)
@@ -256,8 +256,15 @@ class TelegramBusinessBot:
                 self._memory.delete(scope, {ident})
             else:
                 self._memory.mark_owner_reply(scope)
-            if text and not requires_review(text) and not text.startswith(("/", "🤖")):
-                self._memory.add(scope, ident, "owner", text)
+            if (
+                not edited and 0 <= time.time() - date < self._delay_seconds
+                and text and not message.get("forward_origin")
+                and not requires_review(text) and not text.startswith(("/", "🤖"))
+                and self._provider is not None and self._state.is_enabled()
+                and self._memory.allowed(scope)
+                and self._can_reply(await self._get_connection(connection_id))
+            ):
+                self._memory.add(scope, ident, "owner", text, sent_at=date)
             return
         if sender_id != chat_id:
             return
@@ -296,7 +303,7 @@ class TelegramBusinessBot:
         if message.get("forward_origin") or requires_review(text):
             await self._request_review(item)
             return
-        self._memory.add(scope, ident, "contact", text)
+        self._memory.add(scope, ident, "contact", text, sent_at=date)
         if no_reply_needed(text) or self._memory.recently_replied(scope, ident):
             return
         self.reply_manager.schedule(item, delay_seconds=remaining)
@@ -347,7 +354,11 @@ class TelegramBusinessBot:
             return
         self._attempts.append(now)
         try:
-            decision = await self._provider.decide(self._http, history)
+            notes = self._memory.relevant_notes(scope, item.text)
+            if notes:
+                decision = await self._provider.decide(self._http, history, older_notes=notes)
+            else:
+                decision = await self._provider.decide(self._http, history)
         except ProviderUnavailable:
             logger.warning("AI unavailable; automatic reply skipped")
             return
