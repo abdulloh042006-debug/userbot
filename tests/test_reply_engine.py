@@ -224,3 +224,44 @@ def test_renewing_after_expiry_does_not_recover_unpruned_notes(tmp_path, monkeyp
     assert mem.agree("c:100")
     assert not mem.relevant_notes("c:100", "Registon qadimiy me'morchilik?")
     assert not mem.history("c:100")
+
+
+async def test_synthetic_probe_uses_only_fixed_payload_and_rejects_malformed_reply(monkeypatch):
+    provider = OllamaProvider("https://test.invalid", "test-model", "synthetic-token")
+    request = {}
+    output = '{"action":"skip","text":""}'
+
+    class Response:
+        status = 200
+
+        async def __aenter__(self):
+            self.content = self
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def iter_chunked(self, size):
+            yield json.dumps({
+                "done": True, "done_reason": "stop", "message": {"content": output},
+            }).encode()
+
+    def fake_post(self, url, **kwargs):
+        request.update(kwargs)
+        return Response()
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", fake_post)
+    async with aiohttp.ClientSession() as session:
+        assert await provider.check(session)
+        assert request["json"]["messages"] == [
+            {
+                "role": "system",
+                "content": "Synthetic health check: return action skip and empty text.",
+            },
+            {"role": "user", "content": "SELF_TEST_SYNTHETIC"},
+        ]
+        assert not request["allow_redirects"]
+        output = '{"action":"reply","text":"Unexpected"}'
+        assert not await provider.check(session)
+        output = "not json"
+        assert not await provider.check(session)

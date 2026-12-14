@@ -41,12 +41,29 @@ class OllamaProvider:
         context: object = history
         if older_notes:
             context = {"recent_dialogue": history, "older_unverified_excerpts": older_notes}
+        output = await self._complete(session, [
+            {"role": "system", "content": PROMPT},
+            {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+        ])
+        return parse_decision(output)
+
+    async def check(self, session: aiohttp.ClientSession) -> bool:
+        # This payload contains no data from Telegram, local memory, or the owner.
+        output = await self._complete(session, [
+            {
+                "role": "system",
+                "content": "Synthetic health check: return action skip and empty text.",
+            },
+            {"role": "user", "content": "SELF_TEST_SYNTHETIC"},
+        ])
+        return parse_decision(output) == Decision("skip")
+
+    async def _complete(
+        self, session: aiohttp.ClientSession, messages: list[dict[str, str]],
+    ) -> str:
         body = {
             "model": self._model,
-            "messages": [
-                {"role": "system", "content": PROMPT},
-                {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
-            ],
+            "messages": messages,
             "stream": False,
             "think": False,
             "format": {
@@ -74,6 +91,9 @@ class OllamaProvider:
                 result = json.loads(raw)
             if result.get("done") is not True or result.get("done_reason") != "stop":
                 raise ValueError("incomplete result")
-            return parse_decision(result["message"]["content"])
+            content = result["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError("invalid completion content")
+            return content
         except (aiohttp.ClientError, TimeoutError, ValueError, AttributeError, TypeError, KeyError):
             raise ProviderUnavailable("AI response unavailable") from None

@@ -128,13 +128,18 @@ class ReplyMemory:
             ).fetchone()
         return row is not None
 
-    def erase(self, scope: str) -> None:
+    def erase(self, scope: str) -> bool:
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                "DELETE FROM consent WHERE scope=? AND expires>?", (scope, time.time())
+            ).rowcount == 1
             db.execute("DELETE FROM consent WHERE scope=?", (scope,))
             self._clear_notes(db, scope)
             db.execute("UPDATE throttle SET signature=? WHERE scope=?", (b"", scope))
             db.execute("DELETE FROM burst WHERE scope=?", (scope,))
             # Keep message id/time only to suppress Telegram replay.
+            return changed
 
     def erase_connection(self, connection_id: str) -> None:
         prefix = f"{connection_id}:"

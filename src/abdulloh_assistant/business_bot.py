@@ -27,6 +27,9 @@ from abdulloh_assistant.reply_provider import OllamaProvider, ProviderUnavailabl
 
 logger = logging.getLogger(__name__)
 
+_HEALTH_TTL = 900
+_HEALTH_COOLDOWN = 60
+
 _ALLOWED_UPDATES = [
     "message",
     "business_connection",
@@ -66,6 +69,8 @@ class TelegramBusinessBot:
         self._notices: deque[float] = deque(maxlen=10)
         self._reviewed: dict[str, float] = {}
         self._last_prune = 0.0
+        self._last_health_attempt: float | None = None
+        self._health_verified: float | None = None
         self._http: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -269,15 +274,25 @@ class TelegramBusinessBot:
         if sender_id != chat_id:
             return
         command = normalized(text)
+        remaining = self._delay_seconds - (time.time() - date)
         if not edited and command == "/ai stop":
             self.reply_manager.cancel(chat_id)
-            self._memory.erase(scope)
+            changed = self._memory.erase(scope)
+            # Removal never depends on a provider, Telegram connection, or successful ack.
+            if (
+                changed and remaining > 0
+                and self._provider is not None and self._state.is_enabled()
+            ):
+                try:
+                    if self._can_reply(await self._get_connection(connection_id)):
+                        await self._ack_consent(connection_id, chat_id, ident, enabled=False)
+                except (TelegramBotAPIError, TimeoutError, aiohttp.ClientError):
+                    logger.warning("Consent confirmation unavailable")
             return
         if edited:
             self.reply_manager.cancel(chat_id)
             self._memory.delete(scope, {ident})
             return
-        remaining = self._delay_seconds - (time.time() - date)
         if remaining <= 0 or not self._state.is_enabled() or self._provider is None:
             return
         if not self._can_reply(await self._get_connection(connection_id)):
@@ -292,7 +307,8 @@ class TelegramBusinessBot:
             self._memory.notice(scope)
             return
         if command == "/ai agree":
-            self._memory.agree(scope)
+            if self._memory.agree(scope):
+                await self._ack_consent(connection_id, chat_id, ident, enabled=True)
             return
         if not self._memory.allowed(scope):
             return
@@ -307,6 +323,53 @@ class TelegramBusinessBot:
         if no_reply_needed(text) or self._memory.recently_replied(scope, ident):
             return
         self.reply_manager.schedule(item, delay_seconds=remaining)
+
+    async def _ack_consent(
+        self, connection_id: str, chat_id: int, ident: int, *, enabled: bool,
+    ) -> None:
+        text = (
+            "Rozilik saqlandi. Bekor qilish uchun /ai stop yozing."
+            if enabled else "Rozilik bekor qilindi. Bu chatning bot xotirasi o‘chirildi."
+        )
+        try:
+            await self._send_text(connection_id, chat_id, f"{DISCLOSURE}\n{text}", ident)
+        except (TelegramBotAPIError, TimeoutError, aiohttp.ClientError):
+            logger.warning("Consent confirmation unavailable")
+
+    def _readiness_status(self) -> str:
+        switch = "yoqilgan" if self._state.is_enabled() else "o‘chirilgan"
+        configured = "sozlangan" if self.ai_configured else "sozlanmagan"
+        verified = (
+            self.ai_configured and self._health_verified is not None
+            and time.monotonic() - self._health_verified < _HEALTH_TTL
+        )
+        check = "sintetik sinovdan o‘tgan" if verified else "tasdiqlanmagan"
+        delivery = (
+            "Haqiqiy chatda ishlashi tekshirilmagan."
+            if self.ai_configured else "AI javob yuborilmaydi."
+        )
+        return (f"Avtomatik javob: {switch}. Xususiy AI: {configured}. "
+                f"AI ulanishi: {check}. {delivery}")
+
+    async def _run_synthetic_check(self) -> str:
+        if self._provider is None or self._http is None:
+            return "Xususiy AI sozlanmagan yoki xizmat ulanmagan; sinov bajarilmadi."
+        now = time.monotonic()
+        if (
+            self._last_health_attempt is not None
+            and now - self._last_health_attempt < _HEALTH_COOLDOWN
+        ):
+            return "Sinovlar orasida kamida bir daqiqa kuting."
+        self._last_health_attempt = now
+        self._health_verified = None
+        try:
+            passed = await self._provider.check(self._http)
+        except ProviderUnavailable:
+            passed = False
+        if not passed:
+            return "Sintetik sinov o‘tmadi. AI ulanishi tasdiqlanmadi."
+        self._health_verified = time.monotonic()
+        return "Sintetik sinov o‘tdi. Hech qanday Telegram suhbati AI serveriga yuborilmadi."
 
     async def _request_review(self, item: PendingAutoReply) -> None:
         scope = self._scope(item.connection_id, item.chat_id)
@@ -402,7 +465,8 @@ class TelegramBusinessBot:
                 f"Kechikish: {self._delay_seconds // 60} daqiqa\n\n"
                 "/auto on — yoqish\n"
                 "/auto off — o‘chirish\n"
-                "/auto status — holatni tekshirish"
+                "/auto status — holatni ko‘rish\n"
+                "/auto check — sun’iy ma’lumot bilan AI ulanishini sinash"
             )
         elif command == "/auto":
             parts = text.split()
@@ -415,18 +479,14 @@ class TelegramBusinessBot:
                 self.reply_manager.clear()
                 reply = "Avtomatik javob O‘CHIRILDI. Kutilayotgan javoblar bekor qilindi."
             elif action == "status":
-                status = "ON" if self._state.is_enabled() else "OFF"
-                ai_status = (
-                    "Xususiy AI manzili sozlangan (ulanish hali tasdiqlanmagan)"
-                    if self.ai_configured
-                    else "Xususiy AI sozlanmagan; avtomatik javob yuborilmaydi"
-                )
-                reply = (
-                    f"Avtomatik javob: {status}. {ai_status}. "
-                    f"Kechikish: {self._delay_seconds // 60} daqiqa."
-                )
+                reply = f"{self._readiness_status()} Kechikish: {self._delay_seconds // 60} daqiqa."
+            elif action == "check":
+                date = message.get("date")
+                if not isinstance(date, int) or not -30 <= time.time() - date < self._delay_seconds:
+                    return
+                reply = await self._run_synthetic_check()
             else:
-                reply = "Buyruqlar: /auto on, /auto off, /auto status"
+                reply = "Buyruqlar: /auto on, /auto off, /auto status, /auto check"
         else:
             return
         await self._call(

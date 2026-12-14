@@ -79,3 +79,15 @@ or identifiable sensitive details as older excerpts. Older excerpts are encrypte
 24 per chat and expire seven days after the original turn. Deleting the original Telegram
 message deletes its excerpt. Opting out with /ai stop or revoking Business access removes that
 memory. Existing users must agree to the updated notice; earlier consent and content are not reused.
+
+
+### Owner readiness check
+
+/auto status reports the automatic-reply switch separately from a configured endpoint and a
+recently successful synthetic health check. /auto check is owner-only, accepts a fresh
+command, and probes the configured model with a fixed synthetic payload. It does not send
+Telegram messages or chat history to the AI endpoint and does not enable auto-reply, request
+consent, or prove end-to-end delivery in a real chat. Successful verification expires after
+15 minutes or on restart; a failed new test immediately clears it. Private chat opt-in and
+opt-out acknowledge a successful state change once, when delivery is still allowed. Opt-out
+always cancels replies and removes local memory even if its confirmation cannot be sent.

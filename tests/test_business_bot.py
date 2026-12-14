@@ -117,7 +117,8 @@ async def test_revocation_erases_and_cancels(bridge):
     await bot._handle_update({"business_message": incoming("/ai stop", 4)})
     await asyncio.sleep(0.03)
     assert not mem.allowed("c:100") and not mem.history("c:100")
-    assert send.await_count == decide.await_count == 0
+    assert decide.await_count == 0
+    assert send.await_count == 1 and "Rozilik bekor qilindi." in send.await_args.args[1]["text"]
 
 
 async def test_no_reply_for_low_signal_or_bot_and_no_fallback_on_failure(bridge):
@@ -210,3 +211,95 @@ async def test_live_update_passes_only_relevant_older_notes_and_deletes_them(bri
     }})
     assert not mem.relevant_notes("c:100", "Buxoro adabiyoti?")
     assert not mem.allowed("c:100")
+
+
+def owner_control(text: str, **extras: Any) -> dict[str, Any]:
+    return {
+        "from": {"id": 99}, "chat": {"id": 99, "type": "private"},
+        "text": text, "date": int(time.time()), **extras,
+    }
+
+
+async def test_owner_readiness_distinguishes_switch_configuration_and_verification(bridge):
+    bot, _, decide, send, state = bridge
+    assert bot._provider is not None
+    bot._provider.check = AsyncMock(return_value=True)
+    check = bot._provider.check
+    state.enabled = False
+    await bot._handle_update({"message": owner_control("/auto status")})
+    text = send.await_args.args[1]["text"]
+    assert "o‘chirilgan" in text and "sozlangan" in text and "tasdiqlanmagan" in text
+    await bot._handle_update({"message": owner_control("/auto check", date=int(time.time()) - 999)})
+    await bot._handle_update({"message": owner_control("/auto check", **{"from": {"id": 1}})})
+    assert check.await_count == 0
+    await bot._handle_update({"message": owner_control("/auto check")})
+    assert check.await_count == 1 and decide.await_count == 0
+    assert "Hech qanday Telegram suhbati" in send.await_args.args[1]["text"]
+    await bot._handle_update({"message": owner_control("/auto status")})
+    assert "sintetik sinovdan o‘tgan" in send.await_args.args[1]["text"]
+    assert "Haqiqiy chatda ishlashi tekshirilmagan" in send.await_args.args[1]["text"]
+    await bot._handle_update({"message": owner_control("/auto check")})
+    assert check.await_count == 1 and "bir daqiqa" in send.await_args.args[1]["text"]
+    check.side_effect = ProviderUnavailable()
+    assert bot._last_health_attempt is not None
+    bot._last_health_attempt -= 61
+    await bot._handle_update({"message": owner_control("/auto check")})
+    assert check.await_count == 2 and "tasdiqlanmadi" in send.await_args.args[1]["text"]
+    assert bot._health_verified is None
+    bot._provider = None
+    await bot._handle_update({"message": owner_control("/auto status")})
+    assert "sozlanmagan" in send.await_args.args[1]["text"]
+    assert "AI javob yuborilmaydi" in send.await_args.args[1]["text"]
+
+
+async def test_expired_health_check_not_advertised_as_verified(bridge):
+    bot, _, _, _, _ = bridge
+    bot._health_verified = time.monotonic() - 901
+    assert "tasdiqlanmagan" in bot._readiness_status()
+
+
+async def test_consent_acknowledges_only_real_changes_once(bridge):
+    bot, mem, decide, send, _ = bridge
+    for mid, phrase in enumerate(
+        ["/ai agree", "/ai info", "/ai agree", "/ai agree", "/ai stop", "/ai stop"], 1,
+    ):
+        await bot._handle_update({"business_message": incoming(phrase, mid)})
+    assert not mem.allowed("c:100")
+    assert decide.await_count == 0
+    assert send.await_count == 3
+    payloads = [call.args[1] for call in send.await_args_list]
+    assert "Rozilik saqlandi." in payloads[1]["text"]
+    assert "Rozilik bekor qilindi." in payloads[2]["text"]
+    assert [payload["reply_parameters"]["message_id"] for payload in payloads] == [2, 3, 5]
+
+
+async def test_revocation_erases_even_when_ack_fails_or_cannot_send(bridge):
+    from abdulloh_assistant.business_bot import TelegramBotAPIError
+
+    bot, mem, decide, send, state = bridge
+    await agree(bot)
+    mem.add("c:100", 3, "contact", "Remove this from local memory.")
+    send.side_effect = TelegramBotAPIError("sendMessage", 403)
+    await bot._handle_update({"business_message": incoming("/ai stop", 4)})
+    assert not mem.allowed("c:100") and not mem.history("c:100")
+    assert send.await_count == 1
+    await bot._handle_update({"business_message": incoming("/ai stop", 5)})
+    assert send.await_count == 1
+
+    mem.notice("c:100")
+    assert mem.agree("c:100")
+    mem.add("c:100", 6, "contact", "Remove this from local memory.")
+    state.enabled = False
+    bot._provider = None
+    await bot._handle_update({"business_message": incoming("/ai stop", 7)})
+    assert not mem.allowed("c:100") and not mem.history("c:100")
+    assert send.await_count == 1 and decide.await_count == 0
+
+
+async def test_stale_revocation_erases_without_confirmation(bridge):
+    bot, mem, _, send, _ = bridge
+    await agree(bot)
+    await bot._handle_update({"business_message": incoming(
+        "/ai stop", 3, date=int(time.time()) - 999,
+    )})
+    assert not mem.allowed("c:100") and send.await_count == 0
