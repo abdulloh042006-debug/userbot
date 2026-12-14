@@ -35,8 +35,11 @@ class Settings(BaseSettings):
     telegram_api_hash: SecretStr
     owner_telegram_id: int = Field(gt=0)
     bot_token: SecretStr | None = None
-    # User-provided free DeepSeek-compatible text endpoint; no API key required.
-    ai_api_url: str = "https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php"
+    # No hosted AI or legacy free GET endpoint is enabled by default.
+    private_ai_url: str = ""
+    private_ai_model: str = ""
+    private_ai_token: SecretStr | None = None
+    private_ai_confirmed: bool = False
 
     # Infrastructure.
     database_url: SecretStr
@@ -61,7 +64,7 @@ class Settings(BaseSettings):
     reply_reminder_delay_seconds: int = Field(default=180, ge=60, le=300)
 
     # Runtime state is persisted in PostgreSQL and can be changed with /auto.
-    auto_reply_enabled: bool = True
+    auto_reply_enabled: bool = False
 
     @field_validator("telegram_api_hash")
     @classmethod

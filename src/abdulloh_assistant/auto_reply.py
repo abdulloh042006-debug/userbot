@@ -52,6 +52,8 @@ class DelayedAutoReplyManager:
     def schedule(self, item: PendingAutoReply, *, delay_seconds: float | None = None) -> None:
         if self._closed or not self._is_enabled():
             return
+        if len(self._pending) >= 128 and item.chat_id not in self._pending:
+            return
         previous = self._pending.pop(item.chat_id, None)
         if previous is not None:
             previous[1].cancel()
@@ -96,15 +98,12 @@ class DelayedAutoReplyManager:
                 or not self._is_enabled()
             ):
                 return
-            self._pending.pop(item.chat_id, None)
+            # Keep pending while generating so an owner reply can cancel in-flight AI.
             await self._send_reply(item)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception(
-                "Business auto-reply failed",
-                extra={"chat_id": item.chat_id, "message_id": item.message_id},
-            )
+        except Exception as exc:
+            logger.warning("Business auto-reply failed: %s", type(exc).__name__)
         finally:
             pending = self._pending.get(item.chat_id)
             if pending is not None and pending[1] is current:

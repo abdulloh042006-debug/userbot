@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
+from collections import deque
 from typing import Any
 
 import aiohttp
@@ -15,6 +15,15 @@ from abdulloh_assistant.auto_reply import (
     DelayedAutoReplyManager,
     PendingAutoReply,
 )
+from abdulloh_assistant.reply_memory import ReplyMemory
+from abdulloh_assistant.reply_policy import (
+    DISCLOSURE,
+    NOTICE,
+    no_reply_needed,
+    normalized,
+    requires_review,
+)
+from abdulloh_assistant.reply_provider import OllamaProvider, ProviderUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +53,19 @@ class TelegramBusinessBot:
         delay_seconds: int,
         auto_reply_state: AutoReplyState,
         *,
-        ai_api_url: str,
+        memory: ReplyMemory,
+        provider: OllamaProvider | None = None,
     ) -> None:
         self._token = token
         self._owner_id = owner_telegram_id
         self._delay_seconds = delay_seconds
         self._state = auto_reply_state
-        self._ai_api_url = ai_api_url.strip()
-        self._history: dict[int, list[dict[str, str]]] = {}
+        self._provider = provider
+        self._memory = memory
+        self._attempts: deque[float] = deque(maxlen=20)
+        self._notices: deque[float] = deque(maxlen=10)
+        self._reviewed: dict[str, float] = {}
+        self._last_prune = 0.0
         self._http: aiohttp.ClientSession | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -64,7 +78,7 @@ class TelegramBusinessBot:
 
     @property
     def ai_configured(self) -> bool:
-        return bool(self._ai_api_url)
+        return self._provider is not None
 
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=35, connect=10)
@@ -77,8 +91,9 @@ class TelegramBusinessBot:
                 "Telegram Business bot authenticated",
                 extra={"bot_username": me.get("username", "unknown")},
             )
-            # Long polling and a webhook cannot be used at the same time.
-            await self._call("deleteWebhook", {"drop_pending_updates": False})
+            webhook = await self._call("getWebhookInfo")
+            if not isinstance(webhook, dict) or webhook.get("url"):
+                raise RuntimeError("An active or unrecognized Telegram webhook prevents polling")
             self._poll_task = asyncio.create_task(
                 self._poll_updates(), name="telegram-business-poll"
             )
@@ -118,6 +133,9 @@ class TelegramBusinessBot:
         offset: int | None = None
         while not self._closed:
             try:
+                if time.monotonic() - self._last_prune >= 3600 or not self._last_prune:
+                    self._memory.prune()
+                    self._last_prune = time.monotonic()
                 params: dict[str, Any] = {
                     "timeout": 25,
                     "allowed_updates": _ALLOWED_UPDATES,
@@ -139,8 +157,8 @@ class TelegramBusinessBot:
                             "Telegram Business update was not processed",
                             extra={"method": exc.method, "error_code": exc.error_code},
                         )
-                    except Exception:
-                        logger.exception("Could not process Telegram Business update")
+                    except Exception as exc:
+                        logger.warning("Telegram update failed: %s", type(exc).__name__)
             except asyncio.CancelledError:
                 raise
             except TelegramBotAPIError as exc:
@@ -163,11 +181,14 @@ class TelegramBusinessBot:
                 else:
                     self._connections.pop(connection_id, None)
                     self.reply_manager.cancel_connection(connection_id)
+                    self._memory.erase_connection(connection_id)
             return
 
         message = update.get("business_message") or update.get("edited_business_message")
         if isinstance(message, dict):
-            await self._handle_business_message(message)
+            await self._handle_business_message(
+                message, edited="edited_business_message" in update
+            )
             return
 
         deleted = update.get("deleted_business_messages")
@@ -177,7 +198,10 @@ class TelegramBusinessBot:
             message_ids = {int(value) for value in (deleted.get("message_ids") or [])}
             if isinstance(chat_id, int):
                 # Only cancel if the deleted message is the latest one awaiting a reply.
-                self.reply_manager.cancel_if_deleted(chat_id, message_ids)
+                # Cancel on any deletion: an earlier deleted turn may be in-flight.
+                self.reply_manager.cancel(chat_id)
+                scope = self._scope(str(deleted.get("business_connection_id", "")), chat_id)
+                self._memory.delete(scope, message_ids)
             return
 
         control_message = update.get("message")
@@ -192,194 +216,159 @@ class TelegramBusinessBot:
             "getBusinessConnection",
             {"business_connection_id": connection_id},
         )
-        if isinstance(result, dict):
+        if isinstance(result, dict) and result.get("id") == connection_id:
             self._connections[connection_id] = result
             return result
         return None
 
-    async def _handle_business_message(self, message: dict[str, Any]) -> None:
-        if not self._state.is_enabled():
-            return
+    @staticmethod
+    def _scope(connection_id: str, chat_id: int) -> str:
+        return f"{connection_id}:{chat_id}"
+
+    def _can_reply(self, connection: dict[str, Any] | None) -> bool:
+        return bool(
+            connection and connection.get("is_enabled") is True
+            and (connection.get("user") or {}).get("id") == self._owner_id
+            and (connection.get("rights") or {}).get("can_reply") is True
+        )
+
+    async def _handle_business_message(
+        self, message: dict[str, Any], *, edited: bool = False
+    ) -> None:
         connection_id = str(message.get("business_connection_id", ""))
         chat = message.get("chat") or {}
         sender = message.get("from") or {}
-        chat_id = chat.get("id")
-        sender_id = sender.get("id")
+        chat_id, sender_id = chat.get("id"), sender.get("id")
+        ident, date = message.get("message_id"), message.get("date")
         if (
-            not connection_id
-            or chat.get("type") != "private"
-            or not isinstance(chat_id, int)
-            or not isinstance(sender_id, int)
+            not connection_id or chat.get("type") != "private" or not isinstance(chat_id, int)
+            or not isinstance(sender_id, int) or not isinstance(ident, int) or ident <= 0
+            or not isinstance(date, int) or date > time.time() + 30
+            or sender.get("is_bot") or message.get("sender_business_bot")
+            or message.get("via_bot") or message.get("via_business_bot")
         ):
             return
-
-        text = str(message.get("text") or message.get("caption") or "").strip()
+        scope = self._scope(connection_id, chat_id)
+        text = str(message.get("text") or "").strip()
         if sender_id == self._owner_id:
-            # A manual owner reply must cancel the pending AI response for this chat.
             self.reply_manager.cancel(chat_id)
-            if text:
-                self._append_history(chat_id, "assistant", text)
+            if edited:
+                self._memory.delete(scope, {ident})
+            else:
+                self._memory.mark_owner_reply(scope)
+            if text and not requires_review(text) and not text.startswith(("/", "🤖")):
+                self._memory.add(scope, ident, "owner", text)
             return
-        if sender.get("is_bot", False) or message.get("sender_business_bot"):
+        if sender_id != chat_id:
             return
-        if not text or not self._ai_api_url:
+        command = normalized(text)
+        if not edited and command == "/ai stop":
+            self.reply_manager.cancel(chat_id)
+            self._memory.erase(scope)
             return
-
-        connection = await self._get_connection(connection_id)
-        if (
-            connection is None
-            or not connection.get("is_enabled", False)
-            or not (connection.get("rights") or {}).get("can_reply", False)
-        ):
+        if edited:
+            self.reply_manager.cancel(chat_id)
+            self._memory.delete(scope, {ident})
             return
-
-        message_date = int(message.get("date") or time.time())
-        remaining = self._delay_seconds - (time.time() - message_date)
-        # Do not send late replies for messages which were already old at startup.
-        if remaining <= 0:
+        remaining = self._delay_seconds - (time.time() - date)
+        if remaining <= 0 or not self._state.is_enabled() or self._provider is None:
             return
-
-        sender_name = " ".join(
-            str(part).strip()
-            for part in (sender.get("first_name"), sender.get("last_name"))
-            if part
-        )
-        self._append_history(chat_id, "user", text)
-        item = PendingAutoReply(
-            connection_id=connection_id,
-            chat_id=chat_id,
-            message_id=int(message.get("message_id", 0)),
-            sender_name=sender_name or "Telegram foydalanuvchisi",
-            sender_username=str(sender["username"]) if sender.get("username") else None,
-            text=text[:4000],
-        )
+        if not self._can_reply(await self._get_connection(connection_id)):
+            return
+        if command == "/ai info":
+            now = time.monotonic()
+            if (len(self._notices) == self._notices.maxlen and now - self._notices[0] < 3600
+                    or self._memory.noticed(scope) or self._memory.allowed(scope)):
+                return
+            self._notices.append(now)
+            await self._send_text(connection_id, chat_id, NOTICE, ident)
+            self._memory.notice(scope)
+            return
+        if command == "/ai agree":
+            self._memory.agree(scope)
+            return
+        if not self._memory.allowed(scope):
+            return
+        self.reply_manager.cancel(chat_id)
+        if not text or text.startswith(("/", "🤖")):
+            return
+        item = PendingAutoReply(connection_id, chat_id, ident, "", None, text[:600])
+        if message.get("forward_origin") or requires_review(text):
+            await self._request_review(item)
+            return
+        self._memory.add(scope, ident, "contact", text)
+        if no_reply_needed(text) or self._memory.recently_replied(scope, ident):
+            return
         self.reply_manager.schedule(item, delay_seconds=remaining)
 
-    async def _send_business_reply(self, item: PendingAutoReply) -> None:
-        if not self._state.is_enabled():
+    async def _request_review(self, item: PendingAutoReply) -> None:
+        scope = self._scope(item.connection_id, item.chat_id)
+        now = time.monotonic()
+        self._reviewed = {k: t for k, t in self._reviewed.items() if now - t < 3600}
+        if scope in self._reviewed or len(self._reviewed) >= 10:
             return
-        connection = await self._get_connection(item.connection_id)
+        self._reviewed[scope] = now
+        try:
+            await self._call("sendMessage", {
+                "chat_id": self._owner_id,
+                "text": (
+                    f"AI javob yubormadi. Chat ID: {item.chat_id}, "
+                    f"xabar: {item.message_id}. Xabarni Telegramda ko‘rib, "
+                    "shu suhbatda o‘zingiz javob berishingizni so‘rayman."
+                ),
+                "reply_markup": {"inline_keyboard": [[{
+                    "text": "Suhbatdoshni ochish", "url": f"tg://user?id={item.chat_id}",
+                }]]},
+            })
+        except (TelegramBotAPIError, TimeoutError, aiohttp.ClientError):
+            logger.warning("Owner review notice could not be delivered; reply not sent")
+
+    async def _send_text(self, connection_id: str, chat_id: int, text: str, ident: int) -> Any:
+        return await self._call("sendMessage", {
+            "business_connection_id": connection_id, "chat_id": chat_id, "text": text,
+            "reply_parameters": {"message_id": ident, "allow_sending_without_reply": False},
+            "link_preview_options": {"is_disabled": True},
+        })
+
+    async def _send_business_reply(self, item: PendingAutoReply) -> None:
+        scope = self._scope(item.connection_id, item.chat_id)
         if (
-            connection is None
-            or not connection.get("is_enabled", False)
-            or not (connection.get("rights") or {}).get("can_reply", False)
+            self._http is None or self._provider is None or not self._state.is_enabled()
+            or not self._memory.allowed(scope)
+            or self._memory.recently_replied(scope, item.message_id)
+            or not self._can_reply(await self._get_connection(item.connection_id))
         ):
             return
-        await self._call(
-            "sendMessage",
-            {
-                "business_connection_id": item.connection_id,
-                "chat_id": item.chat_id,
-                "text": await self._generate_reply(item.chat_id),
-            },
-        )
-        logger.info(
-            "Business auto-reply sent",
-            extra={"chat_id": item.chat_id, "message_id": item.message_id},
-        )
-
-    async def _generate_reply(self, chat_id: int) -> str:
-        """Use the owner's free text= endpoint with this chat's recent context."""
-        if self._http is None or not self._ai_api_url:
-            raise RuntimeError("AI API endpoint is not configured")
-
-        history = self._history.get(chat_id, [])[-8:]
-        lines = [
-            "Sen Abdulloh uchun Telegram xabarlariga javob tayyorlaydigan yordamchisan.",
-            "Suhbatdagi oxirgi xabarlar mazmunini hisobga ol.",
-            "Suhbatdosh qaysi tilda yozsa, o‘sha tilda javob ber.",
-            "Tabiiy, aniq va qisqa yoz; odatda 1-3 gap yetarli.",
-            "O‘zingni Abdulloh deb tanishtirma, bilmagan narsangni to‘qima,",
-            "bajarilmagan ishni bajardim deb aytma va asossiz va'da berma.",
-            "Faqat yuboriladigan javob matnini qaytar.",
-            "\nSUHBAT TARIXI:",
-        ]
-        for entry in history:
-            role = "Abdulloh" if entry["role"] == "assistant" else "Suhbatdosh"
-            content = " ".join(entry["content"].split())[:400]
-            lines.append(f"{role}: {content}")
-        prompt = "\n".join(lines)
-        # The provided API accepts a GET ?text= parameter; keep the URL bounded.
-        prompt = prompt[-5000:]
+        history = self._memory.history(scope)
+        if not history or history[-1] != {"role": "contact", "text": item.text}:
+            return
+        now = time.monotonic()
+        if len(self._attempts) == self._attempts.maxlen and now - self._attempts[0] < 3600:
+            return
+        self._attempts.append(now)
         try:
-            async with self._http.get(
-                self._ai_api_url,
-                params={"text": prompt},
-                headers={"Accept": "application/json, text/plain, */*"},
-            ) as response:
-                body = await response.text()
-                if response.status != 200:
-                    logger.error(
-                        "User-provided AI API request failed",
-                        extra={"status": response.status},
-                    )
-                    raise RuntimeError(f"AI API request failed ({response.status})")
-        except (TimeoutError, aiohttp.ClientError) as exc:
-            logger.warning("User-provided AI API connection failed: %s", type(exc).__name__)
-            raise RuntimeError("AI API is temporarily unavailable") from None
-
-        answer = self._extract_api_answer(body)
-        if not answer:
-            raise RuntimeError("AI API returned an empty or unrecognised response")
-        answer = answer[:4000]
-        self._append_history(chat_id, "assistant", answer)
-        return answer
-
-    @staticmethod
-    def _extract_api_answer(body: str) -> str:
-        """Accept plain text or common JSON response shapes from the free endpoint."""
-        raw = body.strip()
-        if not raw:
-            return ""
-        try:
-            payload: Any = json.loads(raw)
-        except json.JSONDecodeError:
-            looks_like_html = raw.startswith("<") and (
-                "<html" in raw[:500].lower() or "<!doctype" in raw[:500].lower()
-            )
-            if looks_like_html:
-                return ""
-            return raw
-
-        def extract(value: Any) -> str:
-            if isinstance(value, str):
-                return value.strip()
-            if isinstance(value, list):
-                for item in value:
-                    found = extract(item)
-                    if found:
-                        return found
-            if isinstance(value, dict):
-                choices = value.get("choices")
-                if isinstance(choices, list) and choices:
-                    first = choices[0]
-                    if isinstance(first, dict):
-                        message = first.get("message")
-                        if isinstance(message, dict):
-                            found = extract(message.get("content"))
-                            if found:
-                                return found
-                        found = extract(first.get("text"))
-                        if found:
-                            return found
-                response_keys = (
-                    "answer", "response", "reply", "text", "output",
-                    "content", "result", "data",
-                )
-                for key in response_keys:
-                    if key in value:
-                        found = extract(value[key])
-                        if found:
-                            return found
-            return ""
-
-        return extract(payload)
-
-    def _append_history(self, chat_id: int, role: str, text: str) -> None:
-        history = self._history.setdefault(chat_id, [])
-        history.append({"role": role, "content": text[:4000]})
-        if len(history) > 20:
-            del history[:-20]
+            decision = await self._provider.decide(self._http, history)
+        except ProviderUnavailable:
+            logger.warning("AI unavailable; automatic reply skipped")
+            return
+        if (
+            not self._state.is_enabled() or not self._memory.allowed(scope)
+            or not self._can_reply(await self._get_connection(item.connection_id))
+        ):
+            return
+        if decision.action == "review":
+            await self._request_review(item)
+            return
+        if decision.action != "reply":
+            return
+        if not self._memory.reserve(scope, item.message_id, normalized(decision.text)):
+            return
+        result = await self._send_text(
+            item.connection_id, item.chat_id, f"{DISCLOSURE}\n{decision.text}", item.message_id
+        )
+        if isinstance(result, dict) and isinstance(result.get("message_id"), int):
+            self._memory.add(scope, result["message_id"], "bot", decision.text)
+        logger.info("Disclosed business auto-reply sent")
 
     async def _handle_control_message(self, message: dict[str, Any]) -> None:
         sender = message.get("from") or {}
@@ -417,9 +406,9 @@ class TelegramBusinessBot:
             elif action == "status":
                 status = "ON" if self._state.is_enabled() else "OFF"
                 ai_status = (
-                    "Bepul AI API manzili sozlangan"
+                    "Xususiy AI manzili sozlangan (ulanish hali tasdiqlanmagan)"
                     if self.ai_configured
-                    else "AI API manzili yo‘q"
+                    else "Xususiy AI sozlanmagan; avtomatik javob yuborilmaydi"
                 )
                 reply = (
                     f"Avtomatik javob: {status}. {ai_status}. "

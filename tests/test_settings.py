@@ -15,7 +15,7 @@ def test_valid_configuration(valid_env):
     assert s.telegram_api_id == 12345
     assert s.owner_telegram_id == 777000111
     assert s.timezone == "Asia/Tashkent"
-    assert s.auto_reply_enabled is True
+    assert s.auto_reply_enabled is False
     assert s.reply_reminders_enabled is False
     assert s.reply_reminder_delay_seconds == 180
     assert s.session_file.name == "telegram.session.enc"
@@ -27,7 +27,7 @@ def test_auto_reply_can_be_enabled(valid_env):
 
 def test_auto_reply_defaults_on_when_not_overridden(valid_env):
     env = {key: value for key, value in valid_env.items() if key != "AUTO_REPLY_ENABLED"}
-    assert make(env).auto_reply_enabled is True
+    assert make(env).auto_reply_enabled is False
 
 
 def test_bot_token_is_loaded_as_secret(valid_env):

@@ -21,6 +21,8 @@ from abdulloh_assistant.database.session import (
     create_session_factory,
 )
 from abdulloh_assistant.reminders import PendingReplyReminder, ReplyReminderManager
+from abdulloh_assistant.reply_memory import ReplyMemory
+from abdulloh_assistant.reply_provider import OllamaProvider
 from abdulloh_assistant.security.crypto import SecretBox
 from abdulloh_assistant.security.session_store import EncryptedSessionStore
 
@@ -79,12 +81,27 @@ async def run() -> None:
             logger.info("Telegram account connected", extra={"owner_id": me.id})
 
             if settings.bot_token is not None:
+                provider = None
+                if settings.private_ai_confirmed and settings.private_ai_url:
+                    try:
+                        provider = OllamaProvider(
+                            settings.private_ai_url,
+                            settings.private_ai_model,
+                            settings.private_ai_token.get_secret_value()
+                            if settings.private_ai_token else "",
+                        )
+                    except ValueError:
+                        logger.warning("Private AI is misconfigured; auto-replies are inactive")
                 business_bot = TelegramBusinessBot(
                     settings.bot_token.get_secret_value(),
                     settings.owner_telegram_id,
                     settings.reply_reminder_delay_seconds,
                     auto_state,
-                    ai_api_url=settings.ai_api_url,
+                    memory=ReplyMemory(
+                        settings.data_dir / "private_reply" / "state.sqlite3",
+                        settings.session_encryption_key.get_secret_value(),
+                    ),
+                    provider=provider,
                 )
                 await business_bot.start()
             else:
@@ -117,7 +134,7 @@ async def run() -> None:
                     return
                 if event.chat_id is None or event.sender_id is None:
                     return
-                if event.sender_id == settings.owner_telegram_id:
+                if event.sender_id == event.chat_id == settings.owner_telegram_id:
                     return
 
                 sender = await event.get_sender()
@@ -151,7 +168,8 @@ async def run() -> None:
 
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/auto(?:\s|$)"))
             async def auto_command(event: events.NewMessage.Event) -> None:
-                if event.sender_id != settings.owner_telegram_id:
+                if (event.sender_id != settings.owner_telegram_id
+                        or event.chat_id != settings.owner_telegram_id):
                     return
                 parts = (event.raw_text or "").strip().split()
                 action = parts[1].lower() if len(parts) > 1 else "status"
@@ -167,9 +185,9 @@ async def run() -> None:
                     status = "ON" if auto_state.is_enabled() else "OFF"
                     connection = "ulangan" if business_bot is not None else "ulanmagan"
                     ai_status = (
-                        "Bepul AI API manzili sozlangan"
+                        "Xususiy AI manzili sozlangan (ulanish hali tasdiqlanmagan)"
                         if business_bot is not None and business_bot.ai_configured
-                        else "AI API ulanmagan"
+                        else "Xususiy AI ulanmagan; avtomatik javoblar yuborilmaydi"
                     )
                     reply = (
                         f"Automatic replies: {status}. "
@@ -181,7 +199,7 @@ async def run() -> None:
 
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/status$"))
             async def status_handler(event: events.NewMessage.Event) -> None:
-                if event.sender_id == settings.owner_telegram_id:
+                if event.sender_id == event.chat_id == settings.owner_telegram_id:
                     auto_status = "ON" if auto_state.is_enabled() else "OFF"
                     bot_status = "connected" if business_bot is not None else "not configured"
                     reminder_state = (
@@ -198,7 +216,7 @@ async def run() -> None:
 
             @client.on(events.NewMessage(outgoing=True, pattern=r"^/sync$"))
             async def sync_handler(event: events.NewMessage.Event) -> None:
-                if event.sender_id == settings.owner_telegram_id:
+                if event.sender_id == event.chat_id == settings.owner_telegram_id:
                     await event.reply("History sync is not enabled yet. No messages were sent.")
 
             logger.info(

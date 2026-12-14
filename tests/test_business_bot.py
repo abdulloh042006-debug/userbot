@@ -1,72 +1,187 @@
+import asyncio
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import aiohttp
+import pytest
+from cryptography.fernet import Fernet
+
 from abdulloh_assistant.business_bot import TelegramBusinessBot
+from abdulloh_assistant.reply_memory import ReplyMemory
+from abdulloh_assistant.reply_policy import DISCLOSURE, Decision
+from abdulloh_assistant.reply_provider import OllamaProvider, ProviderUnavailable
 
 
 class FakeAutoReplyState:
+    enabled = True
+
     def is_enabled(self) -> bool:
-        return True
+        return self.enabled
 
 
-def test_business_bot_reports_free_api_configuration():
-    configured = TelegramBusinessBot(
-        "telegram-token",
-        12345,
-        180,
-        FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php",
-    )
-    unconfigured = TelegramBusinessBot(
-        "telegram-token",
-        12345,
-        180,
-        FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="",
-    )
-
-    assert configured.ai_configured is True
-    assert unconfigured.ai_configured is False
+def incoming(text: str, mid: int, chat: int = 100, **extras: Any) -> dict[str, Any]:
+    return {
+        "chat": {"type": "private", "id": chat}, "from": {"id": chat},
+        "message_id": mid, "date": int(time.time()), "text": text,
+        "business_connection_id": "c", **extras,
+    }
 
 
-def test_business_bot_keeps_separate_bounded_context_per_chat():
-    bot = TelegramBusinessBot(
-        "telegram-token",
-        12345,
-        180,
-        FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php",
-    )
-
-    for index in range(25):
-        bot._append_history(100, "user", f"message {index}")
-    bot._append_history(200, "user", "private conversation")
-
-    assert len(bot._history[100]) == 20
-    assert bot._history[100][0]["content"] == "message 5"
-    assert bot._history[100][-1]["content"] == "message 24"
-    assert bot._history[200] == [{"role": "user", "content": "private conversation"}]
-
-
-def test_free_api_response_parser_accepts_plain_text():
-    bot = TelegramBusinessBot(
-        "telegram-token", 12345, 180, FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php",
-    )
-    assert bot._extract_api_answer("  Salom, yaxshimisiz?  ") == "Salom, yaxshimisiz?"
+@pytest.fixture
+async def bridge(tmp_path: Path):
+    mem = ReplyMemory(tmp_path / "memory.sqlite3", Fernet.generate_key().decode())
+    provider = OllamaProvider("http://127.0.0.1:11434", "qwen3:4b")
+    provider.decide = AsyncMock(return_value=Decision("reply", "Albatta, qanday yordam beray?"))
+    state = FakeAutoReplyState()
+    bot = TelegramBusinessBot("telegram-token", 99, 180, state, memory=mem, provider=provider)
+    bot._connections["c"] = {"user": {"id": 99}, "is_enabled": True, "rights": {"can_reply": True}}
+    bot._call = AsyncMock(return_value={"message_id": 50})
+    bot.reply_manager._delay_seconds = 0.015
+    original_schedule = bot.reply_manager.schedule
+    bot.reply_manager.schedule = lambda item, **kw: original_schedule(item)
+    async with aiohttp.ClientSession() as session:
+        bot._http = session
+        yield bot, mem, provider.decide, bot._call, state
+        bot.reply_manager.close()
+        await asyncio.sleep(0)
 
 
-def test_free_api_response_parser_accepts_common_json_shapes():
-    bot = TelegramBusinessBot(
-        "telegram-token", 12345, 180, FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php",
-    )
-    assert bot._extract_api_answer('{"answer":"Salom!"}') == "Salom!"
-    assert bot._extract_api_answer(
-        '{"choices":[{"message":{"content":"Va alaykum assalom!"}}]}'
-    ) == "Va alaykum assalom!"
+async def agree(bot: TelegramBusinessBot, chat: int = 100) -> None:
+    await bot._handle_update({"business_message": incoming("/ai info", 1, chat)})
+    await bot._handle_update({"business_message": incoming("/ai agree", 2, chat)})
+    bot._call.reset_mock()
 
 
-def test_free_api_response_parser_rejects_html_error_page():
-    bot = TelegramBusinessBot(
-        "telegram-token", 12345, 180, FakeAutoReplyState(),  # type: ignore[arg-type]
-        ai_api_url="https://bymuslim.shop/API/deepseek-v4.1-flash-1017-fast.php",
-    )
-    assert bot._extract_api_answer("<!doctype html><html>error</html>") == ""
+async def test_consent_then_contextual_delayed_reply(bridge):
+    bot, mem, decide, send, _ = bridge
+    await bot._handle_update({"business_message": incoming("Buni eslab qol", 1)})
+    await bot._handle_update({"business_message": incoming("/ai agree", 2)})
+    await asyncio.sleep(0.03)
+    assert not mem.allowed("c:100")
+    assert decide.await_count == send.await_count == 0
+    await agree(bot)
+    await bot._handle_update({"business_message": incoming("Menda ikkita variant bor", 3)})
+    await bot._handle_update({"business_message": incoming("Yana qanaqa variantlar bor?", 4)})
+    await asyncio.sleep(0.05)
+    assert decide.await_args.args[1] == [
+        {"role": "contact", "text": "Menda ikkita variant bor"},
+        {"role": "contact", "text": "Yana qanaqa variantlar bor?"},
+    ]
+    assert send.await_count == 1
+    method, body = send.await_args.args
+    assert method == "sendMessage" and body["text"].startswith(DISCLOSURE)
+    assert body["reply_parameters"]["message_id"] == 4
+    assert mem.history("c:101") == []
+    assert mem.history("c:100")[-1]["role"] == "bot"
+
+
+async def test_sensitive_message_requests_owner_review_without_transcript(bridge):
+    bot, mem, decide, send, _ = bridge
+    await agree(bot)
+    await bot._handle_update({"business_message": incoming("Karta raqami 111122223333", 3)})
+    await asyncio.sleep(0.03)
+    assert mem.history("c:100") == []
+    assert decide.await_count == 0
+    assert send.await_count == 1
+    assert send.await_args.args[1]["chat_id"] == 99
+    assert "111122223333" not in send.await_args.args[1]["text"]
+
+
+async def test_owner_reply_cancels_inflight_generation(bridge):
+    bot, _, decide, send, _ = bridge
+    await agree(bot)
+    entered, released = asyncio.Event(), asyncio.Event()
+
+    async def slow(*args):
+        entered.set()
+        await released.wait()
+        return Decision("reply", "Ha, tushundim.")
+
+    decide.side_effect = slow
+    await bot._handle_update({"business_message": incoming("Qiziq ekan, yana bormi?", 3)})
+    await asyncio.wait_for(entered.wait(), 1)
+    await bot._handle_update({"business_message": incoming(
+        "O‘zim javob beraman", 4, **{"from": {"id": 99}}
+    )})
+    released.set()
+    await asyncio.sleep(0.03)
+    assert send.await_count == 0
+
+
+async def test_revocation_erases_and_cancels(bridge):
+    bot, mem, decide, send, _ = bridge
+    await agree(bot)
+    await bot._handle_update({"business_message": incoming("Qalaysiz?", 3)})
+    await bot._handle_update({"business_message": incoming("/ai stop", 4)})
+    await asyncio.sleep(0.03)
+    assert not mem.allowed("c:100") and not mem.history("c:100")
+    assert send.await_count == decide.await_count == 0
+
+
+async def test_no_reply_for_low_signal_or_bot_and_no_fallback_on_failure(bridge):
+    bot, _, decide, send, _ = bridge
+    await agree(bot)
+    for mid, phrase in enumerate(["👍", "Rahmat!", "xo‘p"], 3):
+        await bot._handle_update({"business_message": incoming(phrase, mid)})
+    await bot._handle_update({"business_message": incoming(
+        "Qalaysiz?", 6, sender_business_bot={"id": 222}
+    )})
+    await asyncio.sleep(0.03)
+    assert send.await_count == decide.await_count == 0
+    decide.side_effect = ProviderUnavailable()
+    await bot._handle_update({"business_message": incoming("Savolim bor?", 7)})
+    await asyncio.sleep(0.05)
+    assert decide.await_count == 1 and send.await_count == 0
+
+
+async def test_model_can_choose_skip_or_review(bridge):
+    bot, _, decide, send, _ = bridge
+    await agree(bot)
+    decide.return_value = Decision("skip")
+    await bot._handle_update({"business_message": incoming("Suhbat tugadi.", 3)})
+    await asyncio.sleep(0.03)
+    assert decide.await_count == 1 and send.await_count == 0
+    decide.return_value = Decision("review")
+    await bot._handle_update({"business_message": incoming("Buni qabul qilasizmi?", 4)})
+    await asyncio.sleep(0.03)
+    assert send.await_args.args[1]["chat_id"] == 99
+
+
+async def test_deletion_cancels_even_if_previous_context_is_deleted(bridge):
+    bot, mem, decide, send, _ = bridge
+    await agree(bot)
+    first = incoming("Shu yerdan boshlaymizmi?", 3)
+    await bot._handle_update({"business_message": first})
+    await bot._handle_update({"business_message": incoming("Boshqa fikr bormi?", 4)})
+    await bot._handle_update({"deleted_business_messages": {
+        "business_connection_id": "c", "chat": first["chat"], "message_ids": [3]
+    }})
+    await asyncio.sleep(0.03)
+    assert mem.history("c:100") == [{"role": "contact", "text": "Boshqa fikr bormi?"}]
+    assert decide.await_count == send.await_count == 0
+
+
+async def test_no_provider_never_automatically_sends(bridge):
+    bot, _, decide, send, _ = bridge
+    bot._provider = None
+    await bot._handle_update({"business_message": incoming("/ai info", 1)})
+    await bot._handle_update({"business_message": incoming("Salom", 2)})
+    await asyncio.sleep(0.03)
+    assert send.await_count == decide.await_count == 0
+
+
+async def test_stale_nonprivate_and_wrong_owner_connections_do_not_process(bridge):
+    bot, _, decide, send, _ = bridge
+    await agree(bot)
+    old = incoming("Qalaysiz?", 3)
+    old["date"] -= 300
+    group = incoming("Qalaysiz?", 4)
+    group["chat"]["type"] = "group"
+    await bot._handle_update({"business_message": old})
+    await bot._handle_update({"business_message": group})
+    bot._connections["c"]["user"]["id"] = 98
+    await bot._handle_update({"business_message": incoming("Qalaysiz?", 5)})
+    await asyncio.sleep(0.03)
+    assert send.await_count == decide.await_count == 0

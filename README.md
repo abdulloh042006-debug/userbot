@@ -2,42 +2,40 @@
 
 Personal Telegram assistant connected to the owner's own Telegram profile through the official Telegram Business / Secretary Mode Bot API, with the existing encrypted Telethon session retained for detecting owner replies.
 
-## Current behavior
-
-- Telegram's connected business bot receives permitted private-chat messages through business_message updates.
-- A new incoming text message starts a 180-second quiet-period timer. Each further incoming message in that chat resets the timer.
-- If the owner sends a message in that chat before the timer fires, Telethon detects the outgoing message and cancels the pending reply.
-- After three quiet minutes, the bot sends a short Uzbek acknowledgement on behalf of the owner's profile using business_connection_id.
-- Only private chats with a live Business connection and the can_reply right are handled. Groups, bot senders and non-text messages are ignored.
-- The bot does not mark messages as read or delete messages. Those permissions are not needed.
-- Automatic replies default to ON. /auto on, /auto off and /auto status can be sent in Saved Messages or to @userrob_bot. The switch is persisted in PostgreSQL and survives restarts.
-- Saved Messages reminders remain OFF by default.
-
-## AI provider status
-
-The first-pass reply composer uses local Uzbek templates; it does not send conversation text to an external AI provider. This is an automatic acknowledgement, not an AI-generated contextual answer. A real LLM provider still needs to be selected and configured. Do not forward private Telegram message content to a third-party AI service until the relevant Telegram terms, privacy disclosure and each chat participant's explicit consent requirements have been addressed.
-
-## Configuration
-
-Required Telegram secrets and IDs are private hosting environment variables. In addition to the existing Telethon session, configure:
-
-- BOT_TOKEN: token for the bot with Secretary Mode enabled in @BotFather.
-- AUTO_REPLY_ENABLED=true: initial default; runtime changes are stored in system_state.
-- REPLY_REMINDER_DELAY_SECONDS=180: three-minute quiet window.
-- REPLY_REMINDERS_ENABLED=false: keep Saved Messages reminders disabled.
-
-Never put BOT_TOKEN, Telegram API credentials, session encryption keys, database URLs or encrypted session files in Git.
-
-## Owner controls
-
-Send these commands from the owner's Telegram account, either in Saved Messages through Telethon or to @userrob_bot after starting its control chat:
-
-- /auto on — enable replies.
-- /auto off — disable replies and cancel pending timers.
-- /auto status — show current state and the delay.
-- /status — show service state.
-
-The Telegram account owner can also disconnect the Secretary Mode bot under **My Profile → Edit Info → Chat Automation**.
+## Contextual replies and privacy
+- The connected Telegram Business bot handles only fresh, private text messages from
+  people in a chat linked to this owner. Replies are disclosed as AI, after a
+  three-minute pause. A human owner reply, edits, deletions, disabling or withdrawing
+  consent cancel pending generation. There is no fixed fallback reply.
+- First tell each contact what the assistant does. The contact requests `/ai info`
+  and explicitly sends `/ai agree` within one hour in that same chat. Consent expires
+  after 30 days. `/ai stop` revokes and clears the chat's context immediately.
+  Do not share the control account or import prior Telegram messages.
+- Once enabled, the assistant keeps up to 12 recent non-sensitive messages or replies
+  per chat, encrypted at rest in `DATA_DIR/private_reply/state.sqlite3`; retention is
+  seven days and expired state is pruned hourly while running. Opt-outs and Telegram
+  deletions purge stored context. Telegram IDs/timestamps used for deduplication also
+  expire after seven days. The directory must be persistent and private; do not copy
+  it into externally shared backups.
+- Short acknowledgements and emoji-only replies are ignored. A local filter keeps common
+  sensitive messages out of AI requests, and the model can independently choose to skip or
+  request manual review. Reviews alert the owner without copying the text. The owner opens
+  the chat and answers directly. Start the management bot's private chat first to receive
+  these alerts.
+- Limits: one delivery attempt per chat every ten minutes; at most two in a row in a
+  sliding 24-hour guard unless the owner replies; no repost of identical output for a day.
+  A provider error produces no message. Ambiguous send failures are never retried.
+- The legacy free GET endpoint and free Gemini credentials are not used. Configure only an
+  Ollama server you control: `PRIVATE_AI_URL`, `PRIVATE_AI_MODEL`, `PRIVATE_AI_CONFIRMED=true`
+  and, for remote HTTPS, `PRIVATE_AI_TOKEN` for the authenticating gateway. For local tests use
+  `http://127.0.0.1:11434`. Don't expose unauthenticated Ollama publicly. The 256 MB FadeHost
+  worker is intended to call a separate machine, not host model weights itself. Don't enable
+  the provider before verifying access, retention and consent wording. No billable API is
+  selected or configured here.
+- Use `/auto on`, `/auto off`, and `/auto status` in Saved Messages or the private
+  management bot. New setups default to off. Existing owner-controlled state is retained,
+  but no AI request or automatic reply occurs until a private provider and chat consent exist.
+  To revoke all recipients independently, disconnect or unshare the bot in Telegram.
 
 ## Local setup
 
